@@ -314,6 +314,8 @@ class LensRequest(BaseModel):
     """No steps for positions before this one."""
     stream_reduce: str = "none"
     stream_index: int | None = None
+    final_stream_reduce: str | None = None
+    """Replaces ``stream_reduce`` at the last layer; ``"head"`` is the model's own stream-collapse head."""
     steering: list[SteeringWire] | None = None
     stream: bool = True
 

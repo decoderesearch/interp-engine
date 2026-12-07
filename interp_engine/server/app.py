@@ -420,6 +420,7 @@ def create_app(config: ServerConfig, *, loader: Callable[[], Any] | None = None)
                 skip_before=req.skip_before,
                 stream_reduce=req.stream_reduce,
                 stream_index=req.stream_index,
+                final_stream_reduce=req.final_stream_reduce,
                 steering_spec=spec,
             )
             async for step in stream:

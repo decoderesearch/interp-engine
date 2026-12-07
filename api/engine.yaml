@@ -364,6 +364,7 @@ operations:
       skip_before: {type: int, default: 0}
       stream_reduce: {type: str, default: "none"}
       stream_index: {type: "int?", default: null}
+      final_stream_reduce: {type: "str?", default: null}
       jacobians: {type: "map[int, tensor]?", default: null}
       softcap: {type: "float?", default: null}
       steering: {type: "steering?", default: null, python_name: steering_spec}
@@ -372,7 +373,9 @@ operations:
       Read each lens at every prompt position, then generate max_tokens tokens and read each as it
       lands. One LensStep per position from skip_before on, in order; a stop token ends it after its
       own step. point names the tap, and stream_reduce/stream_index collapse a stream stack to the
-      d_model vector the lens was fitted on. word_mask [vocab] bool ranks word ids only; the final
+      d_model vector the lens was fitted on; final_stream_reduce replaces stream_reduce at the last
+      layer only, where "head" reads the vector the model itself decodes through its own
+      stream-collapse head. word_mask [vocab] bool ranks word ids only; the final
       layer keeps its true top-1. jacobians carries the default set's J_bar for this call; a
       Jacobian lens otherwise uses the set set_lens_jacobians installed. softcap is applied only where the
       backend's unembed does not apply one. With steering, or inside a steer() block, every read is

@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from interp_engine.steer import GenStep
 
 MANIFEST_VERSION = 1
-MANIFEST_DIGEST = "f25bc48efa531b9a"
+MANIFEST_DIGEST = "de6c4cae36f46d44"
 
 __all__ = [
     "DirectionSet",
@@ -235,6 +235,7 @@ class EngineAPI(Protocol):
         skip_before: int = 0,
         stream_reduce: str = "none",
         stream_index: int | None = None,
+        final_stream_reduce: str | None = None,
         jacobians: Mapping[int, torch.Tensor] | None = None,
         softcap: float | None = None,
         steering_spec: Any = None,
@@ -242,11 +243,13 @@ class EngineAPI(Protocol):
         """Read each lens at every prompt position, then generate max_tokens tokens and read each as
         it lands. One LensStep per position from skip_before on, in order; a stop token ends it
         after its own step. point names the tap, and stream_reduce/stream_index collapse a stream
-        stack to the d_model vector the lens was fitted on. word_mask [vocab] bool ranks word ids
-        only; the final layer keeps its true top-1. jacobians carries the default set's J_bar for
-        this call; a Jacobian lens otherwise uses the set set_lens_jacobians installed. softcap
-        is applied only where the backend's unembed does not apply one. With steering, or inside
-        a steer() block, every read is of the steered forward.
+        stack to the d_model vector the lens was fitted on; final_stream_reduce replaces
+        stream_reduce at the last layer only, where "head" reads the vector the model itself
+        decodes through its own stream-collapse head. word_mask [vocab] bool ranks word ids only;
+        the final layer keeps its true top-1. jacobians carries the default set's J_bar for this
+        call; a Jacobian lens otherwise uses the set set_lens_jacobians installed. softcap is
+        applied only where the backend's unembed does not apply one. With steering, or inside a
+        steer() block, every read is of the steered forward.
         """
         ...
 

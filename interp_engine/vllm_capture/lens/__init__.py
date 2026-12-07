@@ -26,6 +26,7 @@ from interp_engine.vllm_capture.lens.readout import (
     worker_lens_readout,
     worker_lens_transport,
     worker_set_lens_jacobians,
+    worker_stream_head_params,
 )
 from interp_engine.vllm_capture.lens.unembed import (
     _assert_applied_logit_scale_agrees as _assert_applied_logit_scale_agrees,
@@ -54,5 +55,6 @@ __all__ = [
     "worker_lens_transport",
     "worker_lm_head_rows",
     "worker_set_lens_jacobians",
+    "worker_stream_head_params",
     "worker_unembed",
 ]

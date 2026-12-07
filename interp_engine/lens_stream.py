@@ -19,6 +19,7 @@ from interp_engine.address import Address
 from interp_engine.api import LensSpec, LensStep
 from interp_engine.lens_topk import lens_topk
 from interp_engine.residual_basis import reduce_streams
+from interp_engine.stream_head import StreamHead, no_stream_head_error
 
 if TYPE_CHECKING:
     from interp_engine.model import EagerModel
@@ -92,10 +93,12 @@ def prepare(
     stream_reduce: str,
     stream_index: int | None,
     jacobian_sets: Collection[str],
+    final_stream_reduce: str | None = None,
 ) -> list[int]:
     """The union of the lenses' layers, after refusing what no backend can read. No forward.
 
-    ``jacobian_sets`` names the J_bar sets that hold at least one layer.
+    ``jacobian_sets`` names the J_bar sets that hold at least one layer. ``final_stream_reduce`` is
+    checked like ``stream_reduce``, against the same point, and takes no stream index.
     """
     if not lenses:
         raise ValueError("generate_with_lens needs at least one LensSpec")
@@ -118,12 +121,37 @@ def prepare(
             "the Jacobian lens's name."
         )
     model.residual_basis.require_stream_reduction(stream_reduce, stream_index, point=point)
+    if final_stream_reduce is not None:
+        model.residual_basis.require_stream_reduction(final_stream_reduce, None, point=point)
     return sorted({int(layer) for spec in lenses for layer in spec.layers})
 
 
-def _reduce(model: InterpModel, stream_reduce: str, stream_index: int | None) -> Callable[[torch.Tensor], torch.Tensor]:
-    n_streams = model.residual_basis.n_streams if stream_reduce != "none" else None
-    return lambda t: reduce_streams(t, stream_reduce, index=stream_index, n_streams=n_streams)
+def final_layer(model: InterpModel) -> int:
+    """The layer ``final_stream_reduce`` applies at: the last block's output, what the model decodes."""
+    return int(model.n_layers) - 1
+
+
+def _reduce(
+    model: InterpModel,
+    stream_reduce: str,
+    stream_index: int | None,
+    *,
+    final_stream_reduce: str | None = None,
+    head: StreamHead | None = None,
+) -> Callable[[int, torch.Tensor], torch.Tensor]:
+    """``(layer, rows)`` to the reduced rows: ``stream_reduce`` everywhere, ``final_stream_reduce`` at the
+    last layer when given. ``head`` is the model's stream-collapse head, needed by ``'head'``."""
+    if "head" in (stream_reduce, final_stream_reduce) and head is None:
+        raise no_stream_head_error(model.residual_basis.architecture)
+    last = final_layer(model) if final_stream_reduce is not None else -1
+
+    def reduce(layer: int, t: torch.Tensor) -> torch.Tensor:
+        how = final_stream_reduce if final_stream_reduce is not None and int(layer) == last else stream_reduce
+        n_streams = model.residual_basis.n_streams if how != "none" else None
+        index = stream_index if how == "select" else None
+        return reduce_streams(t, how, index=index, n_streams=n_streams, head=head)
+
+    return reduce
 
 
 def _stage(rows: Mapping[int, torch.Tensor], layers: Sequence[int], jacobians: Mapping[int, torch.Tensor] | None):
@@ -242,6 +270,8 @@ def _eager_rows(
     stream_reduce: str,
     stream_index: int | None,
     steering_spec: Any,
+    final_stream_reduce: str | None = None,
+    head: StreamHead | None = None,
 ) -> Iterator[Rows]:
     """The KV-cached loop: the prefill's rows, then one row per generated token as it is read.
 
@@ -253,7 +283,7 @@ def _eager_rows(
 
     ids = [int(t) for t in prompt_token_ids]
     prompt = torch.tensor([ids], device=model.device)
-    reduce = _reduce(model, stream_reduce, stream_index)
+    reduce = _reduce(model, stream_reduce, stream_index, final_stream_reduce=final_stream_reduce, head=head)
     targets = [(layer, *model.resolve_point(point, layer)) for layer in layers]
     stops = stop_token_ids(model)
     captured: dict[int, torch.Tensor] = {}
@@ -277,7 +307,7 @@ def _eager_rows(
         width = int(cur.shape[1])
         lo = max(skip_before - position, 0)
         if lo < width:
-            rows = {layer: reduce(captured[layer][0][lo:]) for layer in layers}
+            rows = {layer: reduce(layer, captured[layer][0][lo:]) for layer in layers}
             yield Rows(position + lo, ids[position + lo : position + width], rows)
         position += width
         if generated >= max_tokens or (generated and ids[-1] in stops):
@@ -308,6 +338,8 @@ async def protocol_rows(
     stream_reduce: str,
     stream_index: int | None,
     steering_spec: Any,
+    final_stream_reduce: str | None = None,
+    head: StreamHead | None = None,
 ) -> AsyncIterator[Rows]:
     """Rows through ``capture_generation_stream``, each position as soon as its row and its id are in.
 
@@ -319,12 +351,12 @@ async def protocol_rows(
     ids = [int(t) for t in prompt_token_ids]
     prompt_len = len(ids)
     points = [Address(point, int(layer)) for layer in layers]
-    reduce = _reduce(model, stream_reduce, stream_index)
+    reduce = _reduce(model, stream_reduce, stream_index, final_stream_reduce=final_stream_reduce, head=head)
     emitted = skip_before
     if max_tokens <= 0 and steering_spec is None and active_steering(model) is None:
         caps = await model.capture(ids, points)
         if emitted < prompt_len:
-            got = {layer: reduce(caps[a])[emitted:] for layer, a in zip(layers, points, strict=True)}
+            got = {layer: reduce(layer, caps[a])[emitted:] for layer, a in zip(layers, points, strict=True)}
             yield Rows(emitted, ids[emitted:], got)
         return
 
@@ -341,7 +373,7 @@ async def protocol_rows(
         for layer, a in zip(layers, points, strict=True):
             block = new.get(a)
             if block is not None:
-                rows[int(layer)].extend(reduce(block).unbind(0))
+                rows[int(layer)].extend(reduce(int(layer), block).unbind(0))
         known = ids + [int(t) for t in token_ids]
         available = min(min(len(r) for r in rows.values()), len(known), limit)
         if emitted < available:
@@ -366,6 +398,8 @@ async def client_steps(
     stream_reduce: str,
     stream_index: int | None,
     steering_spec: Any,
+    final_stream_reduce: str | None = None,
+    head: StreamHead | None = None,
 ) -> AsyncIterator[LensStep]:
     """The read-out on the caller's side: rows from :func:`protocol_rows`, the top-k through
     ``decode_residuals``. For a backend that holds ``J_bar`` here and has no worker read-out.
@@ -378,6 +412,7 @@ async def client_steps(
         stream_reduce=stream_reduce,
         stream_index=stream_index,
         jacobian_sets=[name for name, held in jacobians.items() if held],
+        final_stream_reduce=final_stream_reduce,
     )
     source = protocol_rows(
         model,
@@ -391,6 +426,8 @@ async def client_steps(
         stream_reduce=stream_reduce,
         stream_index=stream_index,
         steering_spec=steering_spec,
+        final_stream_reduce=final_stream_reduce,
+        head=head,
     )
     topk = decode_topk(model, top_n=top_n, word_mask=word_mask)
     async for step in read_out(source, lenses, prompt_len=len(prompt_token_ids), jacobians=jacobians, topk=topk):
@@ -414,6 +451,7 @@ async def fused_steps(
     stream_index: int | None,
     softcap: float | None,
     steering_spec: Any,
+    final_stream_reduce: str | None = None,
 ) -> AsyncIterator[LensStep]:
     """vLLM's worker-side read-out, paired with the token ids. Generation runs ahead of the read-outs,
     so a position is emitted once both have arrived, and never past the request's limit."""
@@ -441,6 +479,7 @@ async def fused_steps(
         steering_spec=steering_spec,
         stream_reduce=stream_reduce,
         stream_index=stream_index,
+        final_stream_reduce=final_stream_reduce,
     )
     async for first, idx_list, probs_list, gen_ids in stream:
         n = int(idx_list[0].shape[0]) // len(lenses[0].layers) if idx_list else 0

@@ -51,6 +51,7 @@ from interp_engine.protocol import (
 from interp_engine.residual_basis import ResidualBasis, vllm_residual_basis
 from interp_engine.sampling import RecommendedSampling, SamplingSettings, read_recommended_sampling, resolve_sampling
 from interp_engine.steer_specs import SteerMethod
+from interp_engine.stream_head import StreamHead, no_stream_head_error
 from interp_engine.vllm_capture import (
     _GLOBAL_POINTS,
     DEFAULT_HS_STORAGE_PATH,
@@ -1187,6 +1188,8 @@ class VLLMModel:
         self._global_intervention: str | None = None
         # Per J_bar set, which layers are resident on the worker, after `set_lens_jacobians`.
         self._lens_jacobian_sets: dict[str, frozenset[int]] = {}
+        self._stream_head: StreamHead | None = None
+        self._stream_head_fetched = False
 
     def _apply_static_state(
         self,
@@ -2922,6 +2925,7 @@ class VLLMModel:
         lens_intervention: dict | None = None,
         stream_reduce: str = "none",
         stream_index: int | None = None,
+        final_stream_reduce: str | None = None,
     ):
         """Stream lens read-outs, yielding ``(first_position, top_idx, top_probs, token_ids)``.
 
@@ -2949,6 +2953,10 @@ class VLLMModel:
         mismatch either way produces a believable shape rather than an error. Which reduction is
         correct is the lens's property, not the model's, so it has to be passed in.
 
+        ``final_stream_reduce`` replaces ``stream_reduce`` at the model's last layer only, for every
+        spec -- ``"head"`` reads the vector the model itself decodes there, through its own
+        stream-collapse head, while the earlier layers keep the lens's reduction.
+
         A yield may carry new ids and NO positions (``top_idx``/``top_probs`` present but with
         zero rows), which is what makes that pairing terminate. The engine outruns the read-out
         RPCs, so one call routinely takes the positions for several sampled tokens and every
@@ -2975,7 +2983,11 @@ class VLLMModel:
         # Gated before the request is registered and before the engine runs, so a mismatch costs no
         # forward and surfaces in the caller's own frame rather than out of a worker RPC.
         self.residual_basis.require_stream_reduction(stream_reduce, stream_index, point=point)
+        if final_stream_reduce is not None:
+            self.residual_basis.require_stream_reduction(final_stream_reduce, None, point=point)
         await self._ensure_engine()
+        if "head" in (stream_reduce, final_stream_reduce) and await self.stream_head() is None:
+            raise no_stream_head_error(self.residual_basis.architecture)
         steering = _legacy_lens_steering(
             lens_intervention, steering_spec, "lens_capture_readout_stream"
         ) or steering_scope_for_call(self, steering_spec, what="a lens read-out")
@@ -3003,6 +3015,11 @@ class VLLMModel:
             "n_streams": self.residual_basis.n_streams if self.residual_basis.stacked_at(point) else None,
             "skip_before": int(skip_before),
         }
+        if final_stream_reduce is not None:
+            # Only when set, so an older worker that would not apply it refuses an unknown key
+            # nowhere and reads out as before; a request that needs it is gated above.
+            readout_spec["final_stream_reduce"] = final_stream_reduce
+            readout_spec["final_layer"] = int(self.n_layers) - 1
 
         captured_rows = 0
 
@@ -3176,6 +3193,7 @@ class VLLMModel:
         skip_before: int = 0,
         stream_reduce: str = "none",
         stream_index: int | None = None,
+        final_stream_reduce: str | None = None,
         jacobians: Mapping[int, torch.Tensor] | None = None,
         softcap: float | None = None,
         steering_spec: Any = None,
@@ -3207,6 +3225,7 @@ class VLLMModel:
             stream_reduce=stream_reduce,
             stream_index=stream_index,
             jacobian_sets=held_sets,
+            final_stream_reduce=final_stream_reduce,
         )
         kw: dict[str, Any] = {
             "point": point,
@@ -3217,6 +3236,7 @@ class VLLMModel:
             "stream_reduce": stream_reduce,
             "stream_index": stream_index,
             "steering_spec": steering_spec,
+            "final_stream_reduce": final_stream_reduce,
         }
         if not here:
             async for step in lens_stream.fused_steps(
@@ -3227,7 +3247,13 @@ class VLLMModel:
         assert jacobians is not None
         dtype = next(iter(jacobians.values())).dtype if jacobians else None
         topk = lens_stream.worker_topk(self, top_n=top_n, softcap=softcap, word_mask=word_mask, dtype=dtype)
-        source = lens_stream.protocol_rows(self, prompt_token_ids, layers, **kw)
+        head = None
+        if "head" in (stream_reduce, final_stream_reduce):
+            # These rows are reduced here rather than in the worker, so the head comes here too.
+            head = await self.stream_head()
+            if head is None:
+                raise no_stream_head_error(self.residual_basis.architecture)
+        source = lens_stream.protocol_rows(self, prompt_token_ids, layers, head=head, **kw)
         async for step in lens_stream.read_out(
             source,
             lenses,
@@ -3236,6 +3262,29 @@ class VLLMModel:
             topk=topk,
         ):
             yield step
+
+    async def stream_head(self) -> StreamHead | None:
+        """The model's stream-collapse head, read off the worker once, or ``None`` when it has none.
+
+        What ``stream_reduce="head"`` applies. A few KiB on DeepSeek-V4 (``[4, 16384]`` and two small
+        vectors), so it is cached here for read-outs reduced on this side.
+        """
+        if self._stream_head_fetched:
+            return self._stream_head
+        await self._ensure_engine()
+        results = await self.engine.collective_rpc("stream_head_params")
+        out = results[0] if isinstance(results, list | tuple) else results
+        head = None
+        if out is not None:
+            head = StreamHead(
+                fn=decode_tensor_payload(out["fn"]),
+                base=decode_tensor_payload(out["base"]),
+                scale=decode_tensor_payload(out["scale"]),
+                rms_eps=float(out["rms_eps"]),
+                hc_eps=float(out["hc_eps"]),
+            )
+        self._stream_head, self._stream_head_fetched = head, True
+        return head
 
     async def set_lens_jacobians(self, jacobians: Mapping[int, torch.Tensor] | None, *, name: str = "default") -> int:
         """Make the Jacobian-lens set ``name`` resident on the worker(s). Returns bytes per rank.
