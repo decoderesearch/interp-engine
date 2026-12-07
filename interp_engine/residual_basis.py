@@ -53,6 +53,7 @@ from dataclasses import dataclass
 import torch
 
 from interp_engine.points import stream_stack_points
+from interp_engine.stream_head import StreamHead, apply_stream_head, no_stream_head_error
 
 # The residual points, whose names encode the single-additive-stream claim. `attn_out`/`mlp_out` are
 # deliberately absent: they name a sublayer's own output, which exists and is `d_model`-wide however
@@ -67,7 +68,11 @@ RESIDUAL_POINTS: frozenset[str] = frozenset({"resid_pre", "resid_mid", "resid_po
 # `mean` and `sum` differ by a factor of `n_streams`, which a fitted lens absorbs (scaling source and
 # target alike leaves the Jacobian unchanged) and a final norm removes before an unembed. They are
 # still separate members, because nothing here knows that the consumer is a fitted lens.
-STREAM_REDUCTIONS: frozenset[str] = frozenset({"none", "mean", "sum", "select"})
+#
+# `head` is the model's own stream-collapse head (see `interp_engine.stream_head`): per-token learned
+# weights, the vector the model itself decodes after its last layer. It needs the head's parameters,
+# so it is valid only where the model has one, which is the backend's question rather than the basis's.
+STREAM_REDUCTIONS: frozenset[str] = frozenset({"none", "mean", "sum", "select", "head"})
 
 
 class ResidualBasisUnsupported(ValueError):
@@ -351,6 +356,7 @@ def reduce_streams(
     *,
     index: int | None = None,
     n_streams: int | None = None,
+    head: StreamHead | None = None,
 ) -> torch.Tensor:
     """Collapse a ``(..., streams, d_model)`` capture to the ``(..., d_model)`` vector a lens decodes.
 
@@ -368,6 +374,8 @@ def reduce_streams(
 
     Whether the reduction is coherent with the trunk at all is :meth:`require_stream_reduction`'s
     question, asked once where the request is validated. This function only refuses what it can see.
+
+    ``head`` is the model's stream-collapse head, required by ``'head'`` and ignored otherwise.
     """
     if reduce not in STREAM_REDUCTIONS:
         raise ValueError(f"unknown stream reduction {reduce!r} (expected one of {sorted(STREAM_REDUCTIONS)})")
@@ -388,6 +396,10 @@ def reduce_streams(
         return tensor.mean(dim=-2)
     if reduce == "sum":
         return tensor.sum(dim=-2)
+    if reduce == "head":
+        if head is None:
+            raise no_stream_head_error()
+        return apply_stream_head(tensor, head)
     if index is None:
         raise ValueError("stream reduction 'select' needs a stream index")
     if not 0 <= index < tensor.shape[-2]:

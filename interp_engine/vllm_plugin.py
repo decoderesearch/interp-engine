@@ -75,6 +75,7 @@ from interp_engine.vllm_capture import (
     worker_resolvable_points,
     worker_set_lens_jacobians,
     worker_set_static_delta,
+    worker_stream_head_params,
     worker_unembed,
     worker_unregister_static_write,
     worker_unregister_steering,
@@ -211,6 +212,9 @@ class InterpWorkerExtension:
         self, req_id: str, spec: dict, word_mask_payload: tuple | None, final: bool
     ) -> dict[str, Any]:
         return worker_lens_capture_readout(self, req_id, spec, word_mask_payload, final)
+
+    def stream_head_params(self) -> dict[str, Any] | None:
+        return worker_stream_head_params(self)
 
     def lens_transport(self, payload: tuple, layers: list[int], name: str = "default") -> dict[str, Any]:
         return worker_lens_transport(self, payload, layers, name)

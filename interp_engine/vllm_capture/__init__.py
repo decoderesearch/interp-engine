@@ -173,6 +173,7 @@ from interp_engine.vllm_capture.lens import (
     worker_lens_transport,
     worker_lm_head_rows,
     worker_set_lens_jacobians,
+    worker_stream_head_params,
     worker_unembed,
 )
 from interp_engine.vllm_capture.mhc import mhc_taps as mhc_taps
@@ -248,6 +249,7 @@ __all__ = [
     "worker_install_lens_intervention",
     "worker_install_steering",
     "worker_lens_capture_readout",
+    "worker_stream_head_params",
     "worker_lens_readout",
     "worker_lens_transport",
     "worker_lm_head_rows",

@@ -21,6 +21,7 @@ import torch
 from interp_engine.address import Address, format_address
 from interp_engine.lens_topk import lens_topk
 from interp_engine.residual_basis import reduce_streams
+from interp_engine.stream_head import StreamHead, find_stream_head, no_stream_head_error
 from interp_engine.vllm_capture._demux import _get_demux, _maybe_unregister, _release_hook
 from interp_engine.vllm_capture._payload import (
     decode_tensor_payload,
@@ -36,6 +37,37 @@ from interp_engine.vllm_capture.lens.unembed import (
 )
 from interp_engine.vllm_capture.static import _fail_capture, take_static_rows
 from interp_engine.vllm_capture.static import _state as _static_state
+
+_NO_HEAD = object()
+
+
+def worker_stream_head(worker: object) -> StreamHead | None:
+    """This worker's model's stream-collapse head, resolved once and kept on the worker.
+
+    Its tensors are the model's own parameters (detached, not copied), so holding them costs nothing.
+    """
+    cached = getattr(worker, "_ie_stream_head", None)
+    if cached is _NO_HEAD:
+        return None
+    if isinstance(cached, StreamHead):
+        return cached
+    head = find_stream_head(_worker_model(worker))
+    setattr(worker, "_ie_stream_head", _NO_HEAD if head is None else head)  # noqa: B010
+    return head
+
+
+def worker_stream_head_params(worker: object) -> dict[str, Any] | None:
+    """The stream head as payloads, for a client that reduces rows on its own side. ``None`` without one."""
+    head = worker_stream_head(worker)
+    if head is None:
+        return None
+    return {
+        "fn": encode_tensor_payload(head.fn.float()),
+        "base": encode_tensor_payload(head.base.float()),
+        "scale": encode_tensor_payload(head.scale.float()),
+        "rms_eps": head.rms_eps,
+        "hc_eps": head.hc_eps,
+    }
 
 
 def _lens_topk(
@@ -205,6 +237,8 @@ def worker_lens_capture_readout(
          "stream_reduce": str,   # how to collapse a stream stack: none/mean/sum/select
          "stream_index": int | None,   # which stream, with "select"
          "n_streams": int | None,      # asserted against the captured axis
+         "final_stream_reduce": str | None,  # overrides stream_reduce at final_layer
+         "final_layer": int | None,
          "skip_before": int}
 
     Types are read out in order against the same positions. A layer with no fitted ``J_bar``
@@ -217,6 +251,11 @@ def worker_lens_capture_readout(
     collapse is correct is a property of the FITTED LENS rather than of the model, so it arrives in
     the spec; see :func:`~interp_engine.residual_basis.reduce_streams`. Defaults to ``"none"``, which
     is a conventional trunk and every caller that predates this.
+
+    ``final_stream_reduce`` replaces ``stream_reduce`` at ``final_layer`` only, for every type. It is
+    how the last layer reads the vector the model itself decodes (``"head"``, the model's own
+    stream-collapse head) while the layers before it keep the reduction the lens was fitted on. Absent,
+    every layer uses ``stream_reduce``.
 
     Positions are walked in ``chunk_positions`` groups because the intermediate is vocab-sized
     (``chunk * n_layers * vocab``); that bound is a worker memory concern only, and no longer
@@ -240,6 +279,17 @@ def worker_lens_capture_readout(
     stream_reduce = str(spec.get("stream_reduce") or "none")
     stream_index = spec.get("stream_index")
     n_streams = spec.get("n_streams")
+    final_stream_reduce = spec.get("final_stream_reduce")
+    final_layer: int | None = None
+    if final_stream_reduce is not None:
+        if spec.get("final_layer") is None:
+            raise ValueError("final_stream_reduce needs final_layer")
+        final_layer = int(spec["final_layer"])
+    head: StreamHead | None = None
+    if "head" in (stream_reduce, final_stream_reduce):
+        head = worker_stream_head(worker)
+        if head is None:
+            raise no_stream_head_error(type(_worker_model(worker)).__name__)
     top_n = int(spec["top_n"])
     softcap = spec.get("softcap")
     chunk_positions = max(1, int(spec.get("chunk_positions", 8)))
@@ -289,11 +339,15 @@ def worker_lens_capture_readout(
         found = rows_by_key.get(key)
         if found is None:
             raise RuntimeError(f"lens read-out asked for {key!r}, which {req_id} did not capture")
+        reduce = stream_reduce
+        if final_stream_reduce is not None and int(layer) == final_layer:
+            reduce = str(final_stream_reduce)
         rows = reduce_streams(
             found,
-            stream_reduce,
-            index=None if stream_index is None else int(stream_index),
+            reduce,
+            index=None if stream_index is None or reduce != "select" else int(stream_index),
             n_streams=None if n_streams is None else int(n_streams),
+            head=head,
         )
         reduced[int(layer)] = rows
         return rows

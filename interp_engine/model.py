@@ -1731,6 +1731,7 @@ class EagerModel:
         skip_before: int = 0,
         stream_reduce: str = "none",
         stream_index: int | None = None,
+        final_stream_reduce: str | None = None,
         jacobians: Mapping[int, torch.Tensor] | None = None,
         softcap: float | None = None,
         steering_spec: Any = None,
@@ -1752,7 +1753,13 @@ class EagerModel:
             stream_reduce=stream_reduce,
             stream_index=stream_index,
             jacobian_sets=[name for name, js in held.items() if js],
+            final_stream_reduce=final_stream_reduce,
         )
+        head = None
+        if "head" in (stream_reduce, final_stream_reduce):
+            from interp_engine.stream_head import find_stream_head
+
+            head = find_stream_head(self.hf_model)
         source = lens_stream.eager_rows(
             self,
             prompt_token_ids,
@@ -1765,6 +1772,8 @@ class EagerModel:
             stream_reduce=stream_reduce,
             stream_index=stream_index,
             steering_spec=steering_spec,
+            final_stream_reduce=final_stream_reduce,
+            head=head,
         )
         topk = lens_stream.decode_topk(self, top_n=top_n, word_mask=word_mask)
         async for step in lens_stream.read_out(
