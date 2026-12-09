@@ -8,6 +8,8 @@ rebuilds the softmax on the client. The masking rules it has to reproduce are in
 
 from __future__ import annotations
 
+import re
+
 import torch
 
 from interp_engine.vllm_capture._payload import attn_payload_key, encode_tensor_payload
@@ -44,6 +46,26 @@ def _attn_op_module(layer: torch.nn.Module) -> torch.nn.Module:
     if op is None:
         raise RuntimeError("Could not locate the attention op (self_attn.attn) on the layer")
     return op
+
+
+_LAYER_INDEX = re.compile(r"(?:^|\.)layers\.(\d+)\.")
+
+
+def _kv_sharing_target(layer: torch.nn.Module) -> int | None:
+    """The layer index whose k/v cache ``layer`` reads, or None when it owns its own k/v.
+
+    vLLM records the target on the attention op as ``kv_sharing_target_layer_name``, a module
+    path such as ``model.language_model.layers.13.self_attn.attn``.
+    """
+    try:
+        op = _attn_op_module(layer)
+    except RuntimeError:
+        return None
+    name = getattr(op, "kv_sharing_target_layer_name", None)
+    if not isinstance(name, str):
+        return None
+    found = _LAYER_INDEX.search(name)
+    return int(found.group(1)) if found else None
 
 
 def attn_absent_reason(model: torch.nn.Module, layer: torch.nn.Module, index: int) -> str:
@@ -120,9 +142,17 @@ def _install_attn_capture(model: torch.nn.Module, layer: torch.nn.Module, index:
 
     Native first, so a model with a real ``self_attn.attn`` behaves exactly as before and the
     Transformers-backend branch is reached only where the module tree genuinely has no such child.
+
+    From vLLM 0.31 the Transformers backend no longer keeps ``model.attention_instances``: it sets
+    the op on the HF attention module as ``self_attn.attn``, so the native lookup finds it -- but
+    ``vllm_attention_forward`` still calls it as ``.forward(...)``, which a pre-hook never sees.
+    An HF-defined ``self_attn`` is how that case is told apart, and it gets the forward wrapper.
     """
     try:
-        return _attn_op_module(layer).register_forward_pre_hook(lambda _m, args: record(args))
+        op = _attn_op_module(layer)
+        if type(_attn_module(layer)).__module__.startswith("transformers."):
+            return _WrappedForward(op, record)
+        return op.register_forward_pre_hook(lambda _m, args: record(args))
     except RuntimeError:
         instances = getattr(model, "attention_instances", None)
         op = instances.get(index) if isinstance(instances, dict) else None
@@ -174,12 +204,21 @@ def worker_capture_attn(worker: object, layers: list[int]) -> None:
             if layer_idx in store or len(args) < 3:
                 return
             q, k, v = args[0], args[1], args[2]
-            store[layer_idx] = (q.detach().clone(), k.detach().clone(), v.detach().clone())
+            # A KV-shared layer (Gemma 4's last ``num_kv_shared_layers``) projects only q, and from
+            # vLLM 0.31 calls its op as ``attn(q, None, None)``: k/v live in the target layer's
+            # cache. Keep the None and fill it from the target at collect.
+            store[layer_idx] = tuple(None if t is None else t.detach().clone() for t in (q, k, v))
 
         return _record
 
+    # The layers whose k/v a requested KV-shared layer reads, captured too so collect can fill
+    # them in. Kept apart from ``layers`` so collect returns only what was asked for.
+    kv_targets = {i: _kv_sharing_target(layer_list[i]) for i in layers}
+    kv_targets = {i: t for i, t in kv_targets.items() if t is not None}
+    capture = list(dict.fromkeys([*layers, *kv_targets.values()]))
+
     try:
-        for layer_idx in layers:
+        for layer_idx in capture:
             handles.append(_install_attn_capture(model, layer_list[layer_idx], layer_idx, _mk(layer_idx)))
     except Exception:
         # A layer the resolver refuses part-way through would otherwise leave the hooks from the
@@ -189,12 +228,12 @@ def worker_capture_attn(worker: object, layers: list[int]) -> None:
         for h in handles:
             h.remove()
         raise
-    worker._np_attn_capture = (store, handles)  # type: ignore[attr-defined]
+    worker._np_attn_capture = (store, handles, set(layers), kv_targets)  # type: ignore[attr-defined]
 
 
 def worker_collect_attn(worker: object) -> dict[str, tuple]:
     """Remove attn hooks; return ``{"q.L"/"k.L"/"v.L"/"sinks.L": payload}`` (CPU)."""
-    store, handles = getattr(worker, "_np_attn_capture", ({}, []))
+    store, handles, requested, kv_targets = getattr(worker, "_np_attn_capture", None) or ({}, [], None, {})
     for h in handles:
         h.remove()
     worker._np_attn_capture = None  # type: ignore[attr-defined]
@@ -202,6 +241,13 @@ def worker_collect_attn(worker: object) -> dict[str, tuple]:
     out: dict[str, tuple] = {}
     # Each rank holds its own heads of q/k/v; gathered here so rank 0 returns them all.
     for layer_idx, (q, k, v) in store.items():
+        if requested is not None and layer_idx not in requested:
+            continue  # captured only as a KV-sharing target
+        if k is None or v is None:
+            target = store.get(kv_targets.get(layer_idx, -1))
+            if target is None or target[1] is None:
+                continue  # no k/v to pair with q: leave the layer out rather than fail the collect
+            k, v = target[1], target[2]
         layer = layer_list[layer_idx]
         out[attn_payload_key("q", layer_idx)] = encode_tensor_payload(gather_attn_role(layer, "q", q))
         out[attn_payload_key("k", layer_idx)] = encode_tensor_payload(gather_attn_role(layer, "k", k))
