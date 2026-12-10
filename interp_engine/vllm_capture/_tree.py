@@ -428,6 +428,22 @@ def _attn_module(layer: torch.nn.Module) -> torch.nn.Module:
     return _first_submodule(layer, _ATTN_ATTRS, "attention module")
 
 
+def _attn_out_module(layer: torch.nn.Module) -> torch.nn.Module:
+    """The module whose output is the attention sublayer's output, for ``attn_out``.
+
+    The attention module itself, except on a gated-delta-net layer (Qwen3-Next, Qwen3.5/3.6), where
+    it is the mixer's ``out_proj``. From vLLM 0.34 the NVIDIA Qwen3.5 decoder drives the mixer through
+    ``linear_attn.forward_cuda(...)`` rather than ``linear_attn(...)``, so a hook on the mixer never
+    fires; ``out_proj`` is still called as a module, and every path through the mixer returns its
+    output unchanged, so the two are the same tensor on every vLLM.
+    """
+    attn = _attn_module(layer)
+    out_proj = getattr(attn, "out_proj", None)
+    if isinstance(out_proj, torch.nn.Module) and hasattr(attn, "in_proj_ba"):
+        return out_proj
+    return attn
+
+
 def _mlp_module(layer: torch.nn.Module) -> torch.nn.Module:
     """The decoder layer's MLP. By name for the same reason as the attention module: it is ``mlp`` on
     the Llama/Qwen/Gemma/GPT-2 impls but ``feed_forward`` elsewhere, and ``layer.mlp`` fails with a
@@ -849,6 +865,87 @@ def _kv_shared_reason(layer: torch.nn.Module | None, name: str) -> str | None:
     )
 
 
+def _unsliced_fused_value_reason(layer: torch.nn.Module | None, name: str) -> str | None:
+    """Why ``value`` cannot be cut out of this layer's fused qkv projection, or None when it can.
+
+    vLLM's Transformers backend keeps the model's own attention and swaps its linears for vLLM's
+    parallel ones, so a fused projection such as GPT-NeoX's ``query_key_value`` arrives as a plain
+    ``ColumnParallelLinear`` that states no head geometry. :func:`value_span` then reads the whole
+    output as the value: three times too wide, and on GPT-NeoX interleaved per head
+    (``[q_h | k_h | v_h]`` for each head), so no contiguous span would be right either. From vLLM 0.32
+    this covers every family whose native module was removed in favour of that backend, pythia among
+    them. Refused rather than sliced, the same way :func:`value_span` refuses a partly stated geometry.
+    """
+    if name != "value" or layer is None:
+        return None
+    try:
+        attn = _attn_module(layer)
+    except RuntimeError:
+        return None
+    if not type(attn).__module__.startswith("transformers.") or facts.value_norm_attr(attn) is not None:
+        return None
+    fused = next(
+        (getattr(attn, a) for a in _ATTN_QKV_PROJ_ATTRS if isinstance(getattr(attn, a, None), torch.nn.Module)), None
+    )
+    if fused is None or any(getattr(fused, g, None) is not None for g in _QKV_GEOMETRY):
+        return None
+    return (
+        f"{type(attn).__name__} runs on vLLM's Transformers backend, where its fused qkv projection is a "
+        f"{type(fused).__name__} that states no head geometry, so the value columns cannot be located in "
+        "its output (on GPT-NeoX they are interleaved per head). The eager backend serves this point."
+    )
+
+
+def _loop_config(model: torch.nn.Module) -> tuple[int, int, int] | None:
+    """``(core_start, core_end, num_passes)`` of a looped trunk, or None on an ordinary one.
+
+    Inkling 2 (``Inkling2LoopForConditionalGeneration``) runs decoder layers ``core_start`` to
+    ``core_end - 1`` ``num_passes`` times per forward with shared weights, so one physical layer is
+    visited several times. Read from the trunk config or its ``text_config``, as a dict or an object.
+    """
+    cfg = _trunk_config(model)
+    for holder in (cfg, getattr(cfg, "text_config", None)):
+        loop = getattr(holder, "loop_config", None) if holder is not None else None
+        if loop is None:
+            continue
+        get = loop.get if isinstance(loop, dict) else (lambda key, _l=loop: getattr(_l, key, None))
+        start, end, passes = get("core_start"), get("core_end"), get("num_passes")
+        if isinstance(start, int) and isinstance(end, int) and isinstance(passes, int) and passes > 1:
+            return start, end, passes
+    return None
+
+
+def _looped_trunk_reason(model: torch.nn.Module, name: str, layer: torch.nn.Module | None) -> str | None:
+    """Why ``name`` cannot be served on a looped trunk, or None when it can.
+
+    Two failures, both silent without this. vLLM's looped model drives its layers from its own
+    (layer, pass) visit loop and never calls a decoder layer as a module, so a residual tap on the
+    layer reads nothing -- ``vllm-static`` returned all zeros for ``resid_post``. And a sublayer inside
+    the looped core fires once per pass: hooked capture caught that as too many rows, but a static
+    buffer is simply overwritten and hands back the last pass under the layer's name. Addressing each
+    visit separately (flattened forward order) is what would serve both; until then, refuse.
+    """
+    loop = _loop_config(model)
+    if loop is None:
+        return None
+    start, end, passes = loop
+    if name in ("resid_pre", "resid_post", "resid_mid") or name in LAYER_RETURN_INDEX:
+        return (
+            "this model runs its decoder layers from its own (layer, pass) visit loop and never calls a "
+            "layer as a module, so no residual-stream point can be tapped on it yet. Sublayer outputs "
+            f"('attn_out', 'mlp_out', ...) on layers outside {start}-{end - 1} are served."
+        )
+    if layer is not None:
+        index = next((i for i, m in enumerate(_get_layers(model)) if m is layer), None)
+        if index is not None and start <= index < end:
+            return (
+                f"layer {index} is inside this model's looped core (layers {start}-{end - 1} run {passes} "
+                "times per forward with shared weights), so it has one value per pass and this point "
+                "cannot yet address a single pass. Layers outside the core are served."
+            )
+    return None
+
+
 def _has_position_mixer(layer: torch.nn.Module) -> bool:
     """Whether this block mixes positions at all -- attention, a state-space mixer or a short conv.
 
@@ -899,12 +996,16 @@ def absent_point_reason(model: torch.nn.Module, name: str, layer: torch.nn.Modul
     A module present and skipped by the forward is the fifth -- Gemma-4's key and value norms on
     its KV-shared tail, see :func:`_kv_shared_reason`.
     """
+    if (looped := _looped_trunk_reason(model, name, layer)) is not None:
+        return looped
     if (fused_o := _fused_o_proj_reason(layer, name)) is not None:
         return fused_o
     if (split := _split_feed_forward_reason(layer, name)) is not None:
         return split
     if (shared := _kv_shared_reason(layer, name)) is not None:
         return shared
+    if (unsliced := _unsliced_fused_value_reason(layer, name)) is not None:
+        return unsliced
     if (mhc := _absent_mhc_reason(layer, name)) is not None:
         return mhc
     if (streams := _multi_stream_residual_reason(layer, name)) is not None:
@@ -1037,7 +1138,9 @@ def _resolve_module(layer: torch.nn.Module, name: str) -> torch.nn.Module:
         )
     if name in ("mlp_in", "mlp_out"):
         return _mlp_boundary(layer, name)
-    if name in ("attn_out", "attn_in"):
+    if name == "attn_out":
+        return _attn_out_module(layer)
+    if name == "attn_in":
         return _attn_module(layer)
     if name == "z":
         return _attn_out_proj(layer)
@@ -1059,7 +1162,7 @@ def _resolve_module(layer: torch.nn.Module, name: str) -> torch.nn.Module:
     if name == "mlp_out_post":
         return _post_sublayer_norm(layer, mlp_side=True) or _mlp_boundary(layer, "mlp_out")
     if name == "attn_out_post":
-        return _post_sublayer_norm(layer, mlp_side=False) or _attn_module(layer)
+        return _post_sublayer_norm(layer, mlp_side=False) or _attn_out_module(layer)
     # The residual between the sublayers, at the pre-MLP norm's input. Aliases `mlp_in` where the
     # block has no pre-MLP norm (OLMo-2/3), whose MLP reads the residual directly.
     if name == "resid_mid":

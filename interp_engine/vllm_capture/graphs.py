@@ -46,16 +46,28 @@ def _module() -> Any:
     return _MODULE
 
 
-def breakable_graphs_enabled() -> bool:
+def breakable_graphs_enabled(compilation_config: Any = None) -> bool:
     """Whether vLLM has selected its breakable-cudagraph path in this process.
 
     Note what this does *not* say: ``enforce_eager=True`` still leaves the flag on -- vLLM sets it
     from the architecture and separately forces ``cudagraph_mode=NONE`` -- so a true answer here
     means "graphs would be breakable ones", not "graphs are running". Anything that changes
     behaviour on a *replaying* engine wants :func:`graphs_replaying` instead.
+
+    Pass the engine's ``compilation_config`` where there is one. From vLLM 0.34 the decision lives on
+    ``compilation_config.use_breakable_cudagraph`` and is no longer written into
+    ``VLLM_USE_BREAKABLE_CUDAGRAPH``, so without the config this reads the environment variable and
+    answers False on an engine that did auto-enable the path.
     """
     bcg = _module()
-    return bool(bcg is not None and bcg.is_breakable_cudagraph_enabled())
+    if bcg is None:
+        return False
+    if compilation_config is not None:
+        try:
+            return bool(bcg.is_breakable_cudagraph_enabled(compilation_config))
+        except TypeError:  # vLLM < 0.34: the check takes no config and reads the environment
+            pass
+    return bool(bcg.is_breakable_cudagraph_enabled())
 
 
 def graphs_replaying() -> bool:
@@ -84,7 +96,7 @@ def graph_debug(worker: object) -> dict[str, Any]:
     compilation = getattr(getattr(worker, "vllm_config", None), "compilation_config", None)
     return {
         "replays_graphs": graphs_replaying(),
-        "breakable_enabled": breakable_graphs_enabled(),
+        "breakable_enabled": breakable_graphs_enabled(compilation),
         "cudagraph_mode": str(getattr(compilation, "cudagraph_mode", None)),
         "compilation_mode": str(getattr(compilation, "mode", None)),
     }

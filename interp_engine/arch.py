@@ -669,7 +669,7 @@ class ArchSpec:
                 f"itself ({self.architecture}); tried {facts.MOE_ROUTER_ATTRS}"
             )
         holder, attr = owner
-        if "forward" in vars(mlp):
+        if (replaced := facts.inline_forward_replacement(mlp)) is not None:
             # A quantizer or kernel loader has replaced the block's forward on the instance, and the
             # replacements route *inline*: transformers' MXFP4 path for gpt-oss calls
             # `F.linear(hidden, self.router.weight, self.router.bias)` and hands the top-k to a
@@ -682,7 +682,7 @@ class ArchSpec:
             # weights and indices have no such escape -- they exist only inside the kernel, and
             # deriving them from the logits would mean guessing this family's top-k convention, which
             # is the recomputation the routing points exist to avoid.
-            replacement = getattr(vars(mlp)["forward"], "__qualname__", "a replacement")
+            replacement = getattr(replaced, "__qualname__", "a replacement")
             elsewhere = (
                 "'router_logits' is still readable, from the block's own output"
                 if facts.inline_routing_logits_index(mlp) is not None

@@ -134,3 +134,23 @@ def test_the_debug_row_survives_a_worker_that_has_no_compilation_config(vllm_mod
 
     assert row["replays_graphs"] is False
     assert row["cudagraph_mode"] == "None"
+
+
+def test_the_flag_is_read_off_the_config_where_vllm_keeps_it(monkeypatch, vllm_module):
+    """From vLLM 0.34 the auto-enabled path is recorded on ``compilation_config.use_breakable_cudagraph``
+    and no longer written into the environment variable, so the env-only reading answered False on an
+    engine that had turned the path on. The worker's config is the source when there is one."""
+    module = vllm_module(flag=False, wrappers=0)
+
+    def is_enabled(compilation_config=None):
+        if compilation_config is not None and compilation_config.use_breakable_cudagraph is not None:
+            return compilation_config.use_breakable_cudagraph
+        return False
+
+    monkeypatch.setattr(module, "is_breakable_cudagraph_enabled", is_enabled)
+    config = SimpleNamespace(use_breakable_cudagraph=True, cudagraph_mode="NONE", mode="NONE")
+    worker = SimpleNamespace(vllm_config=SimpleNamespace(compilation_config=config))
+
+    assert graphs.breakable_graphs_enabled() is False, "the environment says nothing on this vLLM"
+    assert graphs.breakable_graphs_enabled(config) is True
+    assert graphs.graph_debug(worker)["breakable_enabled"] is True
