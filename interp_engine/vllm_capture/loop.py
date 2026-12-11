@@ -16,11 +16,23 @@ Three pieces, all installed the first time a visit is asked for:
 * :func:`gate` makes a hook on a physical sublayer act only while its own visit runs, and
   :func:`visit_of` tells the static wrapper which visit a site belongs to.
 
-Capture and steering both use it. The residual taps are read-only: a write there would be discarded.
+Capture and steering both use it. The residual can be written, though not where the taps first sit:
+
+* ``resid_post`` is written inside the visit's last fused kernel (``mlp_sconv``), which updates the block
+  state and forms the next visit's inputs from it in one call. :func:`_steerable_mix` runs that kernel,
+  hands its result to the visit's ``resid_out`` tap, and when a write changed it, restores the state and
+  runs the kernel again with the change added to ``addend`` (the attention output the kernel adds
+  unconvolved). The kernel's update is linear in ``addend``, so the second run writes exactly the steered
+  state and forms the next inputs from it.
+* ``resid_pre`` is written where the visit's input is not the previous visit's output: visit 0 (the
+  embeddings) and the first visit of every loop pass after the first, which restarts from the prelude's
+  state. There the block state is edited and the attention inputs formed from it again. At every other
+  visit ``resid_pre`` is the previous visit's ``resid_post``, and the frontend sends the write there.
 """
 
 from __future__ import annotations
 
+import contextlib
 import sys
 from collections.abc import Callable
 from typing import Any
@@ -28,8 +40,18 @@ from typing import Any
 import torch
 
 from interp_engine.loop import LoopPlan, loop_plan
+from interp_engine.vllm_capture.loop_attn import INNER_TAP_NAMES, tap_router, tapped_inner_attention
 
-__all__ = ["LOOP_TAP_NAMES", "LoopVisit", "current_visit", "gate", "layer_at", "loop_model", "visit_of"]
+__all__ = [
+    "LOOP_TAP_NAMES",
+    "LoopVisit",
+    "current_visit",
+    "gate",
+    "layer_at",
+    "loop_model",
+    "looped_resid_write_reason",
+    "visit_of",
+]
 
 #: The rows of `points.LOOP_POINTS`, each read off an identity tap the visit loop calls.
 LOOP_TAP_NAMES = ("q_in", "k_in", "v_in", "q_message", "k_message", "v_message", "mlp_message")
@@ -48,6 +70,35 @@ class _ResidualTap(torch.nn.Module):
         return hidden
 
 
+def _may_write(tap: torch.nn.Module) -> bool:
+    """Whether a call of ``tap`` can change what it returns: a forward hook, or a static wrap with a write."""
+    return bool(tap._forward_hooks or tap._forward_pre_hooks) or bool(getattr(tap, "_ie_static_writes", False))
+
+
+def _tap_and_delta(tap: torch.nn.Module, state: torch.Tensor) -> torch.Tensor | None:
+    """Call ``tap`` on ``state`` and return what a write added, or None when nothing could write.
+
+    A hook writes by returning a new tensor; a static wrap writes with ``add_`` into ``state`` itself.
+    The difference against a copy taken first covers both.
+    """
+    if not _may_write(tap):
+        tap(state)
+        return None
+    in_place = bool(getattr(tap, "_ie_static_writes", False))
+    before = state.clone() if in_place else state
+    steered = tap(state)
+    if steered is state and not in_place:
+        return None  # only reads ran: a hook writes by returning a new tensor
+    return steered - before
+
+
+class _AttnTap(torch.nn.Module):
+    """Called with a visit's clipped query, cached keys and values, sinks, bias profile and positions."""
+
+    def forward(self, *tensors: torch.Tensor) -> None:
+        return None
+
+
 class LoopVisit(torch.nn.Module):
     """The decoder layer at one visit of a looped trunk.
 
@@ -61,10 +112,17 @@ class LoopVisit(torch.nn.Module):
         self.visit_index = visit
         self.layer_index = layer
         self.pass_index = pass_
+        #: Whether this visit's input is something other than the previous visit's output: visit 0, and a
+        #: loop pass's restart from the prelude. Set by the installer, which knows the core.
+        self.restarts = visit == 0
         self.resid_in = _ResidualTap()
         self.resid_out = _ResidualTap()
         # The split attention inputs and loop messages (`points.LOOP_POINTS`), one identity tap each.
         self.loop_taps = torch.nn.ModuleDict({name: _ResidualTap() for name in LOOP_TAP_NAMES})
+        # `z`, `value` and `router_logits`, formed inside fused kernels (`vllm_capture.loop_attn`).
+        self.inner_taps = torch.nn.ModuleDict({name: _ResidualTap() for name in INNER_TAP_NAMES})
+        # The attention pattern's inputs, handed over as one call (`vllm_capture.loop_attn`).
+        self.attn_tap = _AttnTap()
 
     @property
     def physical(self) -> torch.nn.Module:
@@ -75,6 +133,18 @@ class LoopVisit(torch.nn.Module):
             return super().__getattr__(name)
         except AttributeError:
             return getattr(object.__getattribute__(self, "_ie_physical"), name)
+
+
+@contextlib.contextmanager
+def _pinned(visit: LoopVisit):
+    """Make ``visit`` the running one for the duration: a replayed graph's eager call, which the loop
+    that sets it does not reach."""
+    saved = (_CURRENT[0], _CURRENT_VISIT[0])
+    _CURRENT[0], _CURRENT_VISIT[0] = visit.visit_index, visit
+    try:
+        yield
+    finally:
+        _CURRENT[0], _CURRENT_VISIT[0] = saved
 
 
 def current_visit() -> int | None:
@@ -112,16 +182,37 @@ def _plan_for(looped: torch.nn.Module, n_blocks: int) -> LoopPlan:
 def _install(looped: torch.nn.Module, layers: torch.nn.ModuleList) -> list[LoopVisit]:
     plan = _plan_for(looped, len(layers))
     visits = [LoopVisit(layers[layer], v, layer, pass_) for v, (layer, pass_) in enumerate(plan.visits)]
+    for visit in visits:
+        visit.restarts = visit.visit_index == 0 or (visit.layer_index == plan.core_start and visit.pass_index > 0)
     original = looped._run_layer  # pyright: ignore[reportAttributeAccessIssue]
+    module = sys.modules.get(type(looped).__module__)
 
     def _run_layer(i: int, pass_idx: int, stack: torch.Tensor, num_blocks: int, *rest: Any, **kwargs: Any) -> Any:
         visit = visits[plan.visit(i, pass_idx)]
         _CURRENT[0] = visit.visit_index
         _CURRENT_VISIT[0] = visit
+        visit.__dict__["_ie_resid_out_done"] = False
         try:
-            visit.resid_in(stack[num_blocks])
+            partial = stack[num_blocks]
+            if visit.restarts:
+                # This visit's input is not the previous visit's output, so a write lands here. At every
+                # other visit the worker refuses it at registration (`looped_resid_write_reason`).
+                delta = _tap_and_delta(visit.resid_in, partial)
+                if delta is not None:
+                    if not getattr(visit.resid_in, "_ie_static_writes", False):
+                        # A hook hands its write back; a static wrap has already added it in place.
+                        partial.add_(delta)
+                    if rest and rest[0] is not None:
+                        # A pass restart hands in the prelude's mixes, formed once from the unsteered
+                        # state: form them again from this one, as the loop formed them.
+                        mix = getattr(getattr(module, "attn_res", None), "_ie_original", None) or module.attn_res
+                        query = looped.attn_res.attn_queries[i - 1]  # pyright: ignore[reportAttributeAccessIssue]
+                        rest = (mix(stack[:num_blocks], partial, None, query, None, 0.0, True), *rest[1:])
+            else:
+                visit.resid_in(partial)
             done, outputs = original(i, pass_idx, stack, num_blocks, *rest, **kwargs)
-            visit.resid_out(stack[done])
+            if not visit.__dict__["_ie_resid_out_done"]:
+                visit.resid_out(stack[done])
         finally:
             _CURRENT[0] = None
             _CURRENT_VISIT[0] = None
@@ -135,6 +226,24 @@ def _install(looped: torch.nn.Module, layers: torch.nn.ModuleList) -> list[LoopV
             # vLLM's Inkling layers define `attention` as a method, not a submodule, so there is no
             # module to hook: shadow the bound method on the instance instead.
             layer.__dict__["attention"] = _tapped_attention(attention)
+    for visit in visits:
+        _size_inner_taps(visit)
+    for layer in layers:
+        attn = getattr(layer, "attn", None)
+        inner = getattr(attn, "_attention", None)
+        if callable(inner) and not getattr(inner, "_ie_wrapped", False) and hasattr(attn, "_pass_cache"):
+            attn.__dict__["_attention"] = tapped_inner_attention(attn, inner, lambda: _CURRENT_VISIT[0], _pinned)
+        mlp = getattr(layer, "mlp", None)
+        if isinstance(mlp, torch.nn.Module) and isinstance(
+            getattr(getattr(mlp, "gate", None), "weight", None), torch.Tensor
+        ):
+            mlp.register_forward_pre_hook(tap_router(lambda: _CURRENT_VISIT[0]))
+    for layer in layers:
+        sconv = getattr(layer, "mlp_sconv", None)
+        for method in ("conv_mix", "all_reduce_mix"):
+            bound = getattr(sconv, method, None)
+            if callable(bound) and not getattr(bound, "_ie_wrapped", False):
+                sconv.__dict__[method] = _steerable_mix(bound)
     _wrap_message_mix(looped)
 
     # A plain attribute shadows the method for `self._run_layer(...)` inside `forward`.
@@ -142,6 +251,22 @@ def _install(looped: torch.nn.Module, layers: torch.nn.ModuleList) -> list[LoopV
     looped.__dict__["_ie_visits"] = visits
     looped.__dict__["_ie_plan"] = plan
     return visits
+
+
+def _size_inner_taps(visit: LoopVisit) -> None:
+    """Give each inner tap the width its point has at this visit, for a static buffer to be sized by.
+
+    Read off the physical layer: the sliding and full layers differ in head count and width.
+    """
+    attn = getattr(visit.physical, "attn", None)
+    heads, kv_heads, head_dim = (getattr(attn, name, None) for name in ("num_heads", "num_kv_heads", "head_dim"))
+    if isinstance(heads, int) and isinstance(head_dim, int):
+        visit.inner_taps["z"]._ie_width = heads * head_dim
+    if isinstance(kv_heads, int) and isinstance(head_dim, int):
+        visit.inner_taps["value"]._ie_width = kv_heads * head_dim
+    weight = getattr(getattr(getattr(visit.physical, "mlp", None), "gate", None), "weight", None)
+    if isinstance(weight, torch.Tensor):
+        visit.inner_taps["router_logits"]._ie_width = int(weight.shape[0])
 
 
 def _tap_attention_inputs(_m: torch.nn.Module, args: tuple) -> None:
@@ -171,6 +296,35 @@ def _tapped_attention(original: Any) -> Any:
     return attention
 
 
+def _steerable_mix(original: Any) -> Any:
+    """A visit's last fused kernel (``mlp_sconv.conv_mix`` / ``all_reduce_mix``), with ``resid_post`` writable.
+
+    Both are called as ``(x or workspace, positions, out, stack, last, queries, norm, ..., addend=,
+    residual=)``: ``out`` becomes ``residual + addend + conv(x)``, the new block state, and the return value
+    is the next visit's inputs mixed from it. See the module docstring for why a write reruns the kernel.
+    """
+
+    def mix(*args: Any, **kwargs: Any) -> Any:
+        visit = _CURRENT_VISIT[0]
+        out = args[2] if len(args) > 2 else None
+        addend = kwargs.get("addend")
+        if visit is None or not isinstance(out, torch.Tensor) or not _may_write(visit.resid_out):
+            return original(*args, **kwargs)
+        if addend is None:
+            raise RuntimeError("cannot write resid_post here: the kernel was given no addend to carry the write")
+        start = out.clone()
+        result = original(*args, **kwargs)
+        visit.__dict__["_ie_resid_out_done"] = True
+        delta = _tap_and_delta(visit.resid_out, out)
+        if delta is None:
+            return result
+        out.copy_(start)
+        return original(*args, **{**kwargs, "addend": addend + delta.to(addend.dtype)})
+
+    mix._ie_wrapped = True  # pyright: ignore[reportFunctionMemberAccess]
+    return mix
+
+
 def _wrap_message_mix(looped: torch.nn.Module) -> None:
     """Tap the loop messages, which the visit forms with one ``attn_res`` call and keeps as a local.
 
@@ -193,6 +347,7 @@ def _wrap_message_mix(looped: torch.nn.Module) -> None:
         return out
 
     attn_res._ie_wrapped = True  # type: ignore[attr-defined]
+    attn_res._ie_original = original  # type: ignore[attr-defined]
     module.attn_res = attn_res  # type: ignore[attr-defined]
 
 
@@ -213,6 +368,20 @@ def layer_at(model: torch.nn.Module, index: int, layers: torch.nn.ModuleList | N
             f"(0-{plan.n_visits - 1}; layers {plan.core_start}-{plan.core_end - 1} run {plan.passes} times)"
         )
     return visits[index]
+
+
+def looped_resid_write_reason(layer: object, point: str) -> str | None:
+    """Why a write of ``point`` at this visit cannot land, or None. None for an ordinary layer."""
+    if not isinstance(layer, LoopVisit) or point not in ("resid_pre", "resid_post", "resid_mid"):
+        return None
+    if point == "resid_mid":
+        return "a looped model has no single residual between its attention and its MLP"
+    if point == "resid_pre" and not layer.restarts:
+        return (
+            f"resid_pre at visit {layer.visit_index} is the previous visit's resid_post, which the frontend "
+            "writes instead; the next attention inputs are formed there"
+        )
+    return None
 
 
 def visit_of(layer: object) -> int | None:

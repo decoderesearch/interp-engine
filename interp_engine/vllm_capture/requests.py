@@ -63,7 +63,8 @@ from interp_engine.vllm_capture._tree import (
 from interp_engine.vllm_capture.attn import _attn_op_module, _attn_sinks
 from interp_engine.vllm_capture.capture import worker_addresses
 from interp_engine.vllm_capture.graphs import graph_debug, refuse_writes_reason
-from interp_engine.vllm_capture.loop import LOOP_TAP_NAMES, gate, layer_at, visit_of
+from interp_engine.vllm_capture.loop import LOOP_TAP_NAMES, LoopVisit, gate, layer_at, looped_resid_write_reason
+from interp_engine.vllm_capture.loop_attn import LOOP_ATTN_ROLES, loop_attn_payload
 from interp_engine.vllm_capture.mhc import mhc_taps, require_available, require_steerable
 from interp_engine.vllm_capture.steering import _make_steer_modifiers
 
@@ -400,6 +401,29 @@ def _mk_attn_hook(demux: _Demux, site: Address):
     return _pre
 
 
+def _mk_loop_attn_hook(demux: _Demux, site: Address):
+    """The looped counterpart of :func:`_mk_attn_hook`: each request's rows of the pattern's inputs."""
+    layer = site.layer
+
+    def _pre(_m, args):  # noqa: ANN001
+        if len(args) < 6:
+            return
+        meta = demux.current_meta
+        if meta is None:
+            return
+        req_ids, seq_lens = meta
+        start = 0
+        for i, full_id in enumerate(req_ids):
+            end = start + seq_lens[i]
+            rid = _resolve_rid(demux, full_id)
+            if layer in demux.attn_layers.get(rid, ()):
+                rows = {name: t[start:end].detach().clone() for name, t in zip(LOOP_ATTN_ROLES, args, strict=False)}
+                demux.attn_store.setdefault(rid, {}).setdefault(layer, []).append(rows)
+            start = end
+
+    return _pre
+
+
 # Which combined hook serves each point, split by the side of the module it reads. This is the
 # per-request counterpart of the plain factories the single-request path picks with `_INPUT_POINTS`
 # / `_OUTPUT_POINTS`, and unlike that path it cannot be generic: reconstructing the value differs
@@ -468,6 +492,10 @@ def _install_hook(worker: object, demux: _Demux, site: Address):
     # The q/k/v the pattern recompute reads, at the attention op itself. Not a canonical point --
     # it is an input to one -- so it has no row in the point table and no `_resolve_module` branch.
     if name == "attn":
+        if isinstance(L, LoopVisit):
+            # vLLM's looped Inkling has no attention op module: the visit's own tap is called with the
+            # pattern's inputs from inside the fused attention (`vllm_capture.loop_attn`).
+            return L.attn_tap.register_forward_pre_hook(_mk_loop_attn_hook(demux, site))
         return _attn_op_module(L).register_forward_pre_hook(gate(L, _mk_attn_hook(demux, site)))
     mhc = _DEMUX_MHC_HOOKS.get(name)
     if mhc is not None:
@@ -664,16 +692,9 @@ def _write_site(worker: object, spec: dict) -> Address:
     if reason is not None:
         raise ValueError(reason)
     _refuse_mhc_steer(point)
-    if (
-        point in ("resid_pre", "resid_post", "resid_mid")
-        and visit_of(layer_at(_worker_model(worker), layer)) is not None
-    ):
-        # A looped visit's residual taps are read-only (see `vllm_capture.loop`). Refused here too, since a
-        # worker that installed the write would see it discarded rather than fail.
-        raise ValueError(
-            f"cannot steer {point} on layer {layer}: a looped model's residual cannot be steered on the vLLM "
-            "backends; its sublayer points can"
-        )
+    if (why := looped_resid_write_reason(layer_at(_worker_model(worker), layer), point)) is not None:
+        # Refused here too, since a worker that installed the write would see it discarded rather than fail.
+        raise ValueError(f"cannot steer {point} on layer {layer}: {why}")
     if point == "resid_mid":
         _refuse_unreachable_resid_mid_steer(worker, layer)
     # A point recomputed off the qkv projection is a copy the model never reads (see
@@ -754,10 +775,14 @@ def worker_collect_attn_request(worker: object, req_id: str) -> dict[str, tuple]
     for layer in layers:
         _release_hook(demux, Address("attn", layer))
     _maybe_unregister(demux, req_id)
-    layer_list = _get_layers(_worker_model(worker))
+    model = _worker_model(worker)
+    layer_list = _get_layers(model)
     out: dict[str, tuple] = {}
     for layer, steps in store.items():
         if not steps:
+            continue
+        if isinstance(steps[0], dict):
+            out.update(loop_attn_payload(layer_at(model, layer).physical.attn, layer, steps[0]))
             continue
         # Each rank holds its own heads of q/k/v; gathered here so rank 0 returns them all.
         q = gather_attn_role(layer_list[layer], "q", torch.cat([s[0] for s in steps], dim=0))

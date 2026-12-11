@@ -106,10 +106,18 @@ from separate mixes. `q_message`, `k_message`, `v_message` and `mlp_message` are
 loop pass sends into the next one, so they exist on visits 18–41 only. All seven are capture-only.
 
 Two of the usual points behave differently here. `resid_mid` is refused on every backend: the MLP
-reads a learned mix of earlier block states, not one residual after attention. And on vLLM the
-residual (`resid_pre`, `resid_post`) captures but does not steer, because the model forms the next
-attention input inside the same fused kernel that updates it. Steer `attn_out` or `mlp_out` on a
-visit instead; the eager backend steers any visit's residual.
+reads a learned mix of earlier block states, not one residual after attention. And on vLLM the model
+forms the next visit's attention inputs inside the same fused kernel that updates the residual, so
+residual steering goes through that kernel: a `resid_post` steer reruns it with the edit added to the
+block's update, which is the same arithmetic as editing its output. `resid_pre` at a visit is the
+previous visit's `resid_post` and is steered there, except at visit 0 and at the first visit of
+each later pass, where the loop restarts from a saved state and the input is edited directly.
+
+vLLM's attention for this model also runs as fused kernels, so `z`, `value`, `router_logits` and the
+attention pattern are rebuilt from what those kernels read and wrote: `z` is the output before its
+sigmoid gate, `value` comes back out of the KV cache, `router_logits` is the gate's matmul on the MLP
+input, and the pattern is formed from the clipped query, cached keys, relative-position bias and
+per-token sink. All four work per visit on both vLLM engines.
 
 [embeddings]: https://interp-engine.org/?arch=Qwen3ForCausalLM&point=embeddings
 [resid_pre]: https://interp-engine.org/?arch=Qwen3ForCausalLM&point=resid_pre.2

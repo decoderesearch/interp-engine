@@ -587,6 +587,14 @@ def recompute_attn_from_payloads(payloads, layers, dims, tensor_parallel_size: i
     p = payloads[0] if isinstance(payloads, list | tuple) else payloads
     out: dict[int, dict[str, torch.Tensor]] = {}
     for layer in layers:
+        if (formed := p.get(attn_payload_key("scores", layer))) is not None:
+            # A looped trunk's worker forms the pattern itself (`vllm_capture.loop_attn`).
+            out[int(layer)] = {
+                "scores": decode_tensor_payload(formed).float(),
+                "probs": decode_tensor_payload(p[attn_payload_key("probs", layer)]).float(),
+                "value": decode_tensor_payload(p[attn_payload_key("v", layer)]).float(),
+            }
+            continue
         # A KV-shared layer projects no keys or values of its own: vLLM splits them out of the packed
         # `qkv_proj` (whose k and v slots the checkpoint never loaded), applies neither `k_norm` nor
         # RoPE to them, and hands them to an attention op that ignores the tensors entirely and reads
@@ -917,27 +925,34 @@ def _read_loop_plan(hf_model_id: str, trust_remote_code: bool, n_blocks: int) ->
     return loop_plan(cfg, n_blocks=n_blocks)
 
 
-#: The points a steer cannot reach on a looped trunk under vLLM. Its NVIDIA tree updates the block state
-#: and forms the next visit's attention inputs in one fused kernel, so an edit to the residual between
-#: visits would reach the next MLP and miss the next attention. The sublayer points are steered per visit.
-_LOOPED_UNSTEERABLE = frozenset({"resid_pre", "resid_post", "resid_mid"})
+def _looped_steer_specs(specs: list[dict], loop: LoopPlan | None) -> list[dict]:
+    """``specs`` as the worker writes them on a looped model (Inkling 2); unchanged on any other.
 
-
-def _refuse_looped_steer(specs: Sequence[dict], loop: LoopPlan | None) -> None:
-    """Refuse a residual steer on a looped model; every other point is steered on the visit it names."""
+    The worker writes ``resid_post`` inside the visit's last fused kernel, which also forms the next
+    visit's attention inputs, and ``resid_pre`` where a visit's input is not the previous visit's output
+    (visit 0, and the first visit of a loop pass after the first, which restarts from the prelude). Every
+    other ``resid_pre`` is the previous visit's ``resid_post`` -- the same tensor, read by the same
+    consumers -- so it is sent there. ``resid_mid`` has no single tensor to write.
+    """
     if loop is None:
-        return
+        return specs
+    out: list[dict] = []
     for spec in specs:
         point = str(spec.get("point") or "resid_post")
-        if point in _LOOPED_UNSTEERABLE:
-            layer = spec.get("layer")
+        layer = spec.get("layer")
+        if point == "resid_mid":
             where = loop.describe(int(layer)) if layer is not None else "this model"
             raise ValueError(
-                f"cannot steer {point} at {where} on the vLLM backends: this looped model updates its residual "
-                "and forms the next attention input in one fused kernel, so a residual edit would reach the "
-                "MLP and miss attention. Steer attn_out, mlp_out or another sublayer point on that visit, or "
-                "use the eager backend, which steers the residual of any visit."
+                f"cannot steer resid_mid at {where}: this looped model's MLP reads a mix of earlier block "
+                "states rather than one residual after attention, so there is no single tensor to write. "
+                "Steer resid_post, attn_out or mlp_out on that visit."
             )
+        if point == "resid_pre" and layer is not None and int(layer) > 0:
+            core_layer, pass_ = loop.locate(int(layer))
+            if not (core_layer == loop.core_start and pass_ > 0):
+                spec = {**spec, "point": "resid_post", "layer": int(layer) - 1}
+        out.append(spec)
+    return out
 
 
 def _validate_steer_points(specs: Sequence[dict], basis: ResidualBasis | None = None) -> None:
@@ -1739,9 +1754,8 @@ class VLLMModel:
             return bad_layer
         if address.name in ("attn_probs", "attn_scores"):
             if getattr(self, "loop", None) is not None:
-                from interp_engine.vllm_capture.attn import LOOPED_ATTN_REASON
-
-                return LOOPED_ATTN_REASON
+                # Formed on the worker inside the attention's eager break, on either engine.
+                return None
             try:
                 # The pair is per-layer, so a caller who named no layer is asking whether the
                 # engine recomputes attention at all. Layer 0 answers that.
@@ -1939,8 +1953,7 @@ class VLLMModel:
 
         specs = steering_spec_to_worker_specs(steering_spec)
         _validate_steer_points(specs, self._basis_if_loaded())
-        _refuse_looped_steer(specs, getattr(self, "loop", None))
-        return specs
+        return _looped_steer_specs(specs, getattr(self, "loop", None))
 
     async def _register_static_write(
         self,
@@ -3493,6 +3506,8 @@ class VLLMModel:
         from interp_engine.vllm_capture.static import ATTN_STATIC_POINT
 
         layers = [int(x) for x in layers]
+        if getattr(self, "loop", None) is not None:
+            return await self._capture_attention_looped(prompt_token_ids, layers)
         static_attn = self._use_static_attn(layers)
         if not static_attn:
             self._require_hooks("Attention capture")
@@ -3527,6 +3542,43 @@ class VLLMModel:
             )
         return recompute_attn_from_payloads(payloads, layers, self._attn_dims, self.tensor_parallel_size)
 
+    async def _capture_attention_looped(
+        self, prompt_token_ids: Sequence[int], layers: Sequence[int]
+    ) -> dict[int, dict[str, torch.Tensor]]:
+        """:meth:`capture_attention` on a looped trunk (Inkling 2), where ``layers`` are visits.
+
+        The worker forms the pattern itself (``vllm_capture.loop_attn``): its inputs are read inside the
+        attention's eager break, which runs on every forward, so a graph engine serves it the same way.
+        """
+        from vllm import SamplingParams  # pyright: ignore[reportMissingImports]
+
+        loop = self.loop
+        for layer in layers:
+            loop.locate(int(layer))  # out of range is refused here, before any RPC
+        await self._ensure_engine()
+        rid = self._new_request_id("np-attn")
+        demuxed = not self.graph_replay
+        if demuxed:
+            await self.engine.collective_rpc("register_attn", args=(rid, list(layers)))
+        else:
+            # No per-request demux on a graph engine: the single-request lifecycle, which records the
+            # first forward that reaches each visit -- this one, when nothing else is in flight.
+            await self.engine.collective_rpc("capture_attn", args=(list(layers),))
+        try:
+            await self._run_one(
+                self._prompt(prompt_token_ids, private_kv_for=rid),
+                SamplingParams(max_tokens=1, temperature=0.0),
+                request_id=rid,
+            )
+        finally:
+            collect = ("collect_attn_request", (rid,)) if demuxed else ("collect_attn", ())
+            payloads = await asyncio.shield(self.engine.collective_rpc(collect[0], args=collect[1]))
+        p = payloads[0] if isinstance(payloads, list | tuple) else payloads
+        for layer in layers:
+            if attn_payload_key("scores", int(layer)) not in p:
+                raise RuntimeError(f"attention capture returned nothing at {loop.describe(int(layer))}")
+        return recompute_attn_from_payloads(p, list(layers), {})
+
     async def set_steering(self, specs: list[dict]) -> None:
         """Install additive steering write-hooks on all workers (single-request use).
 
@@ -3534,7 +3586,7 @@ class VLLMModel:
         (list[float]), "coeff"}``. Clear with :meth:`clear_steering`.
         """
         _validate_steer_points(specs, self._basis_if_loaded())
-        _refuse_looped_steer(specs, getattr(self, "loop", None))
+        specs = _looped_steer_specs(list(specs), getattr(self, "loop", None))
         self._require_static_writes(specs, "Steering")
         await self._ensure_engine()
         if self._use_static_writes():

@@ -302,14 +302,6 @@ def capture(
         if layer is not None and (point, int(layer)) in declared
     ]
     attn_layers = _softmax_attention_layers(hf_id, layers) if "attn_scores" in points else []
-    if attn_layers and getattr(model, "loop", None) is not None:
-        # A looped trunk's attention recompute is refused for every layer; see `refuses`.
-        print(
-            f"[vllm-static/{hf_id}] point 'attn_scores' unavailable: {model.refuses('attn_scores', attn_layers[0])}",
-            file=sys.stderr,
-            flush=True,
-        )
-        attn_layers = []
 
     def _servable(addresses: list[str]) -> list[str]:
         """``addresses`` minus the ones the engine refuses, each reason printed once.

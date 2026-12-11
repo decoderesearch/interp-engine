@@ -105,9 +105,41 @@ def worker_resolvable_attn(worker: object, layers: list[int]) -> dict[str, str]:
 
     model = _worker_model(worker)
     if loop_model(model) is not None:
-        return {str(int(i)): LOOPED_ATTN_REASON for i in layers}
+        return {str(int(i)): _looped_attn_reason(model, int(i)) for i in layers}
     layer_list = _get_layers(model)
     return {str(int(i)): attn_absent_reason(model, layer_list[int(i)], int(i)) for i in layers}
+
+
+def _looped_attn_reason(model: torch.nn.Module, visit: int) -> str:
+    """``""`` where the loop forms the pattern at ``visit`` (`vllm_capture.loop_attn`), else why not."""
+    from interp_engine.vllm_capture.loop import layer_at
+
+    try:
+        layer = layer_at(model, visit)
+    except (IndexError, ValueError) as exc:
+        return str(exc)
+    attn = getattr(getattr(layer, "physical", None), "attn", None)
+    return "" if getattr(getattr(attn, "_attention", None), "_ie_wrapped", False) else LOOPED_ATTN_REASON
+
+
+def _capture_looped_attn(worker: object, model: torch.nn.Module, layers: list[int]) -> None:
+    """:func:`worker_capture_attn` on a looped trunk: each visit's own tap, first (prefill) call."""
+    from interp_engine.vllm_capture.loop import layer_at
+    from interp_engine.vllm_capture.loop_attn import LOOP_ATTN_ROLES
+
+    store: dict[int, dict] = {}
+    handles = []
+
+    def _mk(visit: int):
+        def _pre(_m, args):  # noqa: ANN001
+            if visit not in store and len(args) >= len(LOOP_ATTN_ROLES):
+                store[visit] = {name: t.detach().clone() for name, t in zip(LOOP_ATTN_ROLES, args, strict=False)}
+
+        return _pre
+
+    for visit in layers:
+        handles.append(layer_at(model, int(visit)).attn_tap.register_forward_pre_hook(_mk(int(visit))))
+    worker._np_attn_capture = (store, handles, set(layers), "loop")  # type: ignore[attr-defined]
 
 
 class _WrappedForward:
@@ -203,6 +235,11 @@ def worker_capture_attn(worker: object, layers: list[int]) -> None:
     directly, which no hook sees.
     """
     model = _worker_model(worker)
+    from interp_engine.vllm_capture.loop import loop_model
+
+    if loop_model(model) is not None:
+        _capture_looped_attn(worker, model, [int(x) for x in layers])
+        return
     layer_list = _get_layers(model)
     store: dict[int, tuple] = {}
     handles = []
@@ -245,6 +282,15 @@ def worker_collect_attn(worker: object) -> dict[str, tuple]:
     for h in handles:
         h.remove()
     worker._np_attn_capture = None  # type: ignore[attr-defined]
+    if kv_targets == "loop":
+        from interp_engine.vllm_capture.loop import layer_at
+        from interp_engine.vllm_capture.loop_attn import loop_attn_payload
+
+        model = _worker_model(worker)
+        looped: dict[str, tuple] = {}
+        for visit, rows in store.items():
+            looped.update(loop_attn_payload(layer_at(model, visit).physical.attn, visit, rows))
+        return looped
     layer_list = _get_layers(_worker_model(worker))
     out: dict[str, tuple] = {}
     # Each rank holds its own heads of q/k/v; gathered here so rank 0 returns them all.

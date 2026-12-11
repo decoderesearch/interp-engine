@@ -19,6 +19,7 @@ from interp_engine import facts
 from interp_engine.address import parse_address
 from interp_engine.points import LOOP_MESSAGE_POINTS, mhc_coefficient_names, vllm_hookable
 from interp_engine.vllm_capture.loop import LOOP_TAP_NAMES, LoopVisit, layer_at, loop_model
+from interp_engine.vllm_capture.loop_attn import INNER_TAP_NAMES
 
 # Which side of the module each point is read from, on *vLLM's* tree. Per-backend by nature: this
 # is where the fused engine differs from eager, since vLLM folds the residual add into the norm and
@@ -913,7 +914,13 @@ def _unsliced_fused_value_reason(layer: torch.nn.Module | None, name: str) -> st
 
 
 #: Points a looped trunk's vLLM runner computes but never passes through a module call.
-_LOOP_UNREACHED = frozenset({"attn_out_post", "mlp_out_post", "router_logits"})
+_LOOP_UNREACHED = frozenset({"attn_out_post", "mlp_out_post"})
+
+
+def _forms_inner_points(layer: LoopVisit) -> bool:
+    """Whether this visit's attention is vLLM's Inkling one, whose ``_attention`` the loop taps."""
+    attn = getattr(layer.physical, "attn", None)
+    return getattr(getattr(attn, "_attention", None), "_ie_wrapped", False)
 
 
 def _looped_trunk_reason(model: torch.nn.Module, name: str, layer: torch.nn.Module | None) -> str | None:
@@ -1141,6 +1148,8 @@ def _resolve_module(layer: torch.nn.Module, name: str) -> torch.nn.Module:
             return layer.resid_out
         if name in LOOP_TAP_NAMES:
             return layer.loop_taps[name]
+        if name in INNER_TAP_NAMES and _forms_inner_points(layer):
+            return layer.inner_taps[name]
         return _resolve_module(layer.physical, name)
     if name in ("resid_post", "resid_pre"):
         return layer

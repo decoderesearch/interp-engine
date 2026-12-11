@@ -432,26 +432,17 @@ def test_the_vllm_worker_steers_only_the_visit_its_spec_names():
     torch.testing.assert_close(out, h)  # only visit 4 moved; visits 2 and 6 run the same module unsteered
 
 
-def test_the_vllm_worker_refuses_a_residual_steer_on_a_visit():
+def test_the_vllm_worker_refuses_a_residual_steer_it_cannot_land():
     from interp_engine.vllm_capture.requests import worker_register_steering
 
     top = _Top()
     worker = SimpleNamespace(model_runner=SimpleNamespace(model=top, prepare_inputs=lambda *a, **k: None))
-    spec = {"layer": 4, "point": "resid_post", "op": "additive", "vector": [1.0, 1.0], "coeff": 1.0}
-    with pytest.raises(ValueError, match="residual cannot be steered"):
-        worker_register_steering(worker, "r0", [spec], [], 3, True)
-
-
-def test_the_vllm_frontend_refuses_a_residual_steer_and_passes_a_sublayer_one():
-    from interp_engine.loop import LoopPlan
-    from interp_engine.vllm_backend import _refuse_looped_steer
-
-    plan = LoopPlan(n_blocks=24, core_start=6, core_end=18, passes=3)
-    with pytest.raises(ValueError, match="layer 10, loop pass 1"):
-        _refuse_looped_steer([{"layer": 22, "point": "resid_post"}], plan)
-    with pytest.raises(ValueError, match="cannot steer resid_post"):
-        _refuse_looped_steer([{"layer": 3}], plan)  # the default point is the residual
-    _refuse_looped_steer([{"layer": 22, "point": "attn_out"}, {"layer": 22, "point": "mlp_out"}], plan)
+    # Visit 3 continues from visit 2; visit 4 restarts the loop from the prelude, so its resid_pre is its own.
+    cases = ((4, "resid_mid", "no single residual"), (3, "resid_pre", "previous visit's resid_post"))
+    for layer, point, match in cases:
+        spec = {"layer": layer, "point": point, "op": "additive", "vector": [1.0, 1.0], "coeff": 1.0}
+        with pytest.raises(ValueError, match=match):
+            worker_register_steering(worker, "r0", [spec], [], 3, True)
 
 
 def test_the_vllm_worker_taps_the_split_attention_inputs_and_loop_messages():
@@ -490,3 +481,227 @@ def test_the_vllm_worker_refuses_a_message_on_the_first_pass():
     with pytest.raises(ValueError, match="loop passes after the first"):
         resolve_capture_module(top, layer_at(top, 3), "q_message")
     resolve_capture_module(top, layer_at(top, 5), "q_message")
+
+
+# --- residual steering on vLLM's looped runner -----------------------------------
+
+
+class _SConv(nn.Module):
+    """vLLM's last fused kernel of a visit in miniature: ``out`` becomes ``residual + addend + conv(x)``,
+    and the return value is the next visit's inputs, mixed from the stack and the new ``out``."""
+
+    def conv_mix(self, x, positions, out, stack, last, queries, norm, addend=None, residual=None, owner=None):  # noqa: ANN001
+        conv = 2 * x + torch.cat([torch.zeros_like(x[:1]), x[:-1]])  # a short convolution over positions
+        new = (0 if residual is None else residual) + addend + conv
+        out.copy_(new)
+        return out * 3 + stack.sum(0)
+
+
+class _RLayer(nn.Module):
+    def __init__(self, layer: int) -> None:
+        super().__init__()
+        self.mlp = _Mlp()
+        self.mlp_sconv = _SConv()
+        self.layer = layer
+
+    def attention(self, positions, inputs, tau, pass_idx=0):  # noqa: ANN001
+        return inputs[0] * 0.5 + self.layer
+
+
+class _RLoopModel(_LoopModel):
+    """As `_LoopModel`, but shaped like the real runner's residual: visit 0 forms its own inputs from the
+    block state, and every visit ends in one fused kernel that writes the state and forms the next inputs."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.layers = nn.ModuleList(_RLayer(i) for i in range(6))
+        self.inject: dict[str, float] = {}
+
+    def _run_layer(self, i, pass_idx, stack, num_blocks, inputs):  # noqa: ANN001
+        layer = self.layers[i]
+        partial = stack[num_blocks]
+        if inputs is None:
+            inputs = partial * 1.0
+        attn_out = layer.attention(None, [inputs], None, pass_idx=pass_idx)
+        mlp = layer.mlp(attn_out + partial, pass_idx=pass_idx)
+        nxt = layer.mlp_sconv.conv_mix(
+            mlp,
+            None,
+            stack[num_blocks],
+            stack[:num_blocks],
+            None,
+            None,
+            None,
+            addend=attn_out,
+            residual=partial.clone(),
+        )
+        return num_blocks, nxt
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        stack = x.new_zeros(4, *x.shape)
+        stack[0].copy_(x)
+        stack[1].copy_(x)
+        inputs = None
+        visits = [(0, 0), (1, 0), *((i, p) for p in range(3) for i in (2, 3)), (4, 0), (5, 0)]
+        for i, p in visits:
+            _, inputs = self._run_layer(i, p, stack, 1, inputs)
+        return inputs
+
+
+def _resid_reference(x: torch.Tensor, visit: int | None, bump: float, *, pre0: bool = False) -> torch.Tensor:
+    """The miniature run by hand, with ``bump`` added to the block state after ``visit`` (or before visit 0)."""
+    stack = x.new_zeros(4, *x.shape)
+    stack[0].copy_(x)
+    stack[1].copy_(x)
+    if pre0:
+        stack[1] += bump
+    inputs = None
+    visits = [(0, 0), (1, 0), *((i, p) for p in range(3) for i in (2, 3)), (4, 0), (5, 0)]
+    for v, (i, p) in enumerate(visits):
+        partial = stack[1].clone()
+        if inputs is None:
+            inputs = partial * 1.0
+        attn_out = inputs * 0.5 + i
+        mlp = attn_out + partial + 100 * (p + 1)
+        conv = 2 * mlp + torch.cat([torch.zeros_like(mlp[:1]), mlp[:-1]])
+        stack[1] = partial + attn_out + conv + (bump if v == visit else 0.0)
+        inputs = stack[1] * 3 + stack[:1].sum(0)
+    return inputs
+
+
+class _RTop(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.model = _RLoopModel()
+
+
+@pytest.mark.parametrize("visit", [0, 3, 5, 9])
+def test_the_vllm_worker_steers_resid_post_inside_the_fused_kernel(visit):
+    """The write lands in the block state *and* in the next inputs the same kernel forms from it."""
+    from interp_engine.address import Address
+    from interp_engine.vllm_capture._demux import _Demux
+    from interp_engine.vllm_capture.requests import _install_hook
+
+    top = _RTop()
+    worker = SimpleNamespace(model_runner=SimpleNamespace(model=top))
+    demux = _Demux(None)
+    demux.registered.add("r0")
+    demux.cap_points["r0"] = set()
+    demux.captures["r0"] = {}
+    demux.current_meta = (["r0"], [3])
+    bump = 7.0
+    demux.steer_mods["r0"] = {Address("resid_post", visit): (lambda seg: torch.full_like(seg, bump), (), 0, True)}
+    handle = _install_hook(worker, demux, Address("resid_post", visit))
+    x = torch.arange(6.0).reshape(3, 2)
+    with torch.no_grad():
+        out = top.model(x)
+    handle.remove()
+    torch.testing.assert_close(out, _resid_reference(x, visit, bump))
+    with torch.no_grad():
+        torch.testing.assert_close(top.model(x), _resid_reference(x, None, 0.0))  # gone once removed
+
+
+def test_the_vllm_worker_steers_resid_pre_at_visit_0():
+    from interp_engine.address import Address
+    from interp_engine.vllm_capture._demux import _Demux
+    from interp_engine.vllm_capture.requests import _install_hook
+
+    top = _RTop()
+    worker = SimpleNamespace(model_runner=SimpleNamespace(model=top))
+    demux = _Demux(None)
+    demux.registered.add("r0")
+    demux.cap_points["r0"] = set()
+    demux.captures["r0"] = {}
+    demux.current_meta = (["r0"], [3])
+    demux.steer_mods["r0"] = {Address("resid_pre", 0): (lambda seg: torch.full_like(seg, 5.0), (), 0, True)}
+    handle = _install_hook(worker, demux, Address("resid_pre", 0))
+    x = torch.arange(6.0).reshape(3, 2)
+    with torch.no_grad():
+        out = top.model(x)
+    handle.remove()
+    torch.testing.assert_close(out, _resid_reference(x, None, 5.0, pre0=True))
+
+
+def test_a_static_write_at_a_restart_lands_once():
+    """A static wrap adds in place, where a hook returns the sum: both must move the input by one delta."""
+    from interp_engine.address import Address
+    from interp_engine.vllm_capture._demux import _Demux
+    from interp_engine.vllm_capture.loop import layer_at
+    from interp_engine.vllm_capture.requests import _install_hook
+
+    x = torch.arange(6.0).reshape(3, 2)
+    top = _RTop()
+    worker = SimpleNamespace(model_runner=SimpleNamespace(model=top))
+    demux = _Demux(None)
+    demux.registered.add("r0")
+    demux.cap_points["r0"] = set()
+    demux.captures["r0"] = {}
+    demux.current_meta = (["r0"], [3])
+    demux.steer_mods["r0"] = {Address("resid_pre", 0): (lambda seg: torch.full_like(seg, 2.0), (), 0, True)}
+    handle = _install_hook(worker, demux, Address("resid_pre", 0))
+    with torch.no_grad():
+        hooked = top.model(x)
+    handle.remove()
+
+    top = _RTop()
+    tap = layer_at(top, 0).resid_in
+    tap.forward = lambda t: t.add_(2.0)
+    tap._ie_static_writes = True
+    with torch.no_grad():
+        static = top.model(x)
+    torch.testing.assert_close(static, hooked)
+
+
+def test_the_vllm_frontend_sends_a_later_resid_pre_to_the_visit_before():
+    from interp_engine.loop import LoopPlan
+    from interp_engine.vllm_backend import _looped_steer_specs
+
+    plan = LoopPlan(n_blocks=24, core_start=6, core_end=18, passes=3)
+    specs = [
+        {"layer": 22, "point": "resid_pre"},
+        {"layer": 0, "point": "resid_pre"},
+        {"layer": 18, "point": "resid_pre"},  # pass 1 restarts from the prelude: its own input
+        {"layer": 9, "point": "mlp_out"},
+    ]
+    assert _looped_steer_specs(specs, plan) == [
+        {"layer": 21, "point": "resid_post"},
+        {"layer": 0, "point": "resid_pre"},
+        {"layer": 18, "point": "resid_pre"},
+        {"layer": 9, "point": "mlp_out"},
+    ]
+    with pytest.raises(ValueError, match="cannot steer resid_mid"):
+        _looped_steer_specs([{"layer": 22, "point": "resid_mid"}], plan)
+    assert _looped_steer_specs(specs, None) is specs
+
+
+def test_eager_routes_at_a_visit_past_the_physical_layer_count():
+    """``moe_layers`` counts physical layers; a later visit runs one of them, so it routes there too."""
+    hf, model = _tiny_inkling()
+    arch = model.arch
+    last = arch.loop.n_visits - 1
+    assert last >= len(arch.quirks.moe_layers)
+    assert arch.is_moe_layer(last) == arch.is_moe_layer(arch.slot_for(last).block)
+
+
+def test_eager_attention_scores_are_per_visit():
+    """Each visit of a core layer gets its own pass's scores, not the last pass's."""
+    from interp_engine.capture import capture_attention_eager
+
+    hf, model = _tiny_inkling()
+    plan = model.arch.loop
+    first = plan.visit(plan.core_start, 0)
+    second = plan.visit(plan.core_start, 1)
+    ids = torch.tensor([[1, 5, 9, 2, 7, 3]])
+    both = capture_attention_eager(model, ids, [first, second])
+    alone = capture_attention_eager(model, ids, [first])
+    torch.testing.assert_close(alone[first]["scores"], both[first]["scores"])
+    assert not torch.allclose(both[first]["scores"], both[second]["scores"])
+    for visit in (first, second):
+        probs, scores = both[visit]["probs"], both[visit]["scores"]
+        # The sink takes a share of each row, so the probabilities are the scores' softmax times one
+        # factor per row: the ratio is constant along every row's visible keys.
+        ratio = probs.float() / torch.softmax(scores.float(), dim=-1)
+        visible = torch.ones_like(ratio, dtype=torch.bool).tril()
+        row = ratio.masked_fill(~visible, float("nan"))
+        spread = (row.nan_to_num(0).amax(-1) - row.nan_to_num(2).amin(-1)).max()
+        assert spread < 1e-2, spread

@@ -632,7 +632,13 @@ class ArchSpec:
         return None if attr is None or layout is None else (getattr(mlp, attr), layout)
 
     def is_moe_layer(self, layer: int) -> bool:
-        """Whether ``layer``'s MLP is a sparse mixture-of-experts block rather than a dense one."""
+        """Whether ``layer``'s MLP is a sparse mixture-of-experts block rather than a dense one.
+
+        On a looped trunk ``layer`` is a visit and ``moe_layers`` counts physical layers, so the visit is
+        mapped to the block it runs first.
+        """
+        if self.loop is not None:
+            layer = self.slot_for(layer).block
         return layer in self.quirks.moe_layers
 
     def mlp_is_half_the_feed_forward(self, layer: int) -> bool:
