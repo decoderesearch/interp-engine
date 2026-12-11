@@ -49,6 +49,66 @@ export const POINTS: PointSpec[] = [
     mergedUnder: "no_pre_attn_norm",
   },
   {
+    name: "q_message",
+    scope: "layer",
+    width: "d_model",
+    role: "attn",
+    description:
+      "The message the previous loop pass sends this layer's query input, before the learned gate blends it in. Only on loop passes after the first. Capture-only.",
+    vllm: "hooks",
+    requires: ["looped_core"],
+  },
+  {
+    name: "k_message",
+    scope: "layer",
+    width: "d_model",
+    role: "attn",
+    description:
+      "The message the previous loop pass sends this layer's key input, before the gate. Only on loop passes after the first. Capture-only.",
+    vllm: "hooks",
+    requires: ["looped_core"],
+  },
+  {
+    name: "v_message",
+    scope: "layer",
+    width: "d_model",
+    role: "attn",
+    description:
+      "The message the previous loop pass sends this layer's value input, before the gate. Only on loop passes after the first. Capture-only.",
+    vllm: "hooks",
+    requires: ["looped_core"],
+  },
+  {
+    name: "q_in",
+    scope: "layer",
+    width: "d_model",
+    role: "attn",
+    description:
+      "What the query projection reads: the normed mix of earlier block states for queries alone. A layer with one attention input reports the same tensor for q_in, k_in and v_in. Capture-only.",
+    vllm: "hooks",
+    requires: ["block_attn_residuals"],
+  },
+  {
+    name: "k_in",
+    scope: "layer",
+    width: "d_model",
+    role: "attn",
+    description:
+      "What the key projection reads: the normed mix of earlier block states for keys alone. Capture-only.",
+    vllm: "hooks",
+    requires: ["block_attn_residuals"],
+  },
+  {
+    name: "v_in",
+    scope: "layer",
+    width: "d_model",
+    role: "attn",
+    description:
+      "What the value projection reads: the normed mix of earlier block states for values alone. Capture-only.",
+    vllm: "hooks",
+    requires: ["block_attn_residuals"],
+  },
+  {
     name: "q_norm_in",
     scope: "layer",
     width: "heads",
@@ -168,7 +228,19 @@ export const POINTS: PointSpec[] = [
     refusedBy: {
       parallel_attn_mlp:
         "A parallel block adds both sublayers to the same residual, so there is no tensor between them.",
+      block_attn_residuals:
+        "The MLP reads a learned mix of earlier block states, not resid_pre + attn_out, so no single residual sits between the sublayers.",
     },
+  },
+  {
+    name: "mlp_message",
+    scope: "layer",
+    width: "d_model",
+    role: "mlp",
+    description:
+      "The message the previous loop pass sends this layer's MLP input, before the gate. Only on loop passes after the first. Capture-only.",
+    vllm: "hooks",
+    requires: ["looped_core"],
   },
   {
     name: "mlp_in",

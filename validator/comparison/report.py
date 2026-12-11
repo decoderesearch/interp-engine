@@ -29,7 +29,7 @@ from datetime import UTC, datetime
 
 from comparison.details import details_link, write_model_details
 from comparison.engine_versions import engine_release
-from comparison.spec import ALL_ENGINES, POINTS, REPORTED_ENGINES, STREAM_POINTS, engine_label
+from comparison.spec import ALL_ENGINES, LOOP_POINTS, POINTS, REPORTED_ENGINES, STREAM_POINTS, engine_label
 
 START = "<!-- ENGINE-COMPARISON:START -->"
 END = "<!-- ENGINE-COMPARISON:END -->"
@@ -475,7 +475,7 @@ def _compared_points() -> str:
     def listed(names: list[str]) -> str:
         return ", ".join(f"`{name}`" for name in names)
 
-    conventional = [name for name in POINTS if name not in STREAM_POINTS]
+    conventional = [name for name in POINTS if name not in STREAM_POINTS and name not in LOOP_POINTS]
     served = [name for name in conventional if "vllm" in POINTS[name]["engines"]]
     eager_only = [name for name in conventional if "vllm" not in POINTS[name]["engines"]]
     phrase = listed(served)
@@ -485,6 +485,11 @@ def _compared_points() -> str:
         phrase += (
             f", and on a trunk carrying several residual streams the hyper-connection rows "
             f"{listed([name for name in POINTS if name in STREAM_POINTS])} (DeepSeek-V4, Motif 3)"
+        )
+    if LOOP_POINTS:
+        phrase += (
+            f", and on a looped trunk the split attention inputs and loop messages "
+            f"{listed([name for name in POINTS if name in LOOP_POINTS])} (Inkling 2), at visits rather than layers"
         )
     return phrase
 

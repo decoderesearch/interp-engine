@@ -38,5 +38,6 @@
  "Qwen/Qwen3.5-0.8B": "Qwen3_5ForConditionalGeneration",
  "Qwen/Qwen3.6-35B-A3B": "Qwen3_5MoeForConditionalGeneration",
  "Qwen/Qwen3.8-27B": "Qwen3_5ForConditionalGeneration",
+ "thinkingmachines/Inkling-2-Mini": "Inkling2LoopForConditionalGeneration",
  "zai-org/GLM-4-9B-0414": "Glm4ForCausalLM"
 }

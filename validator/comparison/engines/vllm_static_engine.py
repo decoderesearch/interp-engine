@@ -302,10 +302,39 @@ def capture(
         if layer is not None and (point, int(layer)) in declared
     ]
     attn_layers = _softmax_attention_layers(hf_id, layers) if "attn_scores" in points else []
+    if attn_layers and getattr(model, "loop", None) is not None:
+        # A looped trunk's attention recompute is refused for every layer; see `refuses`.
+        print(
+            f"[vllm-static/{hf_id}] point 'attn_scores' unavailable: {model.refuses('attn_scores', attn_layers[0])}",
+            file=sys.stderr,
+            flush=True,
+        )
+        attn_layers = []
+
+    def _servable(addresses: list[str]) -> list[str]:
+        """``addresses`` minus the ones the engine refuses, each reason printed once.
+
+        Asked after warmup, which is when the engine has probed the worker for what this checkpoint
+        carries, and before the capture, as the hooked adapter asks `resolvable_points`: `capture` is
+        all-or-nothing, so one refused address (`resid_mid` on a looped trunk) would cost the column.
+        """
+        kept: list[str] = []
+        announced: set[str] = set()
+        for address in addresses:
+            why = model.refuses(address)
+            if not why:
+                kept.append(address)
+                continue
+            message = f"[vllm-static/{hf_id}] point '{address.split('.')[0]}' unavailable: {why}"
+            if message not in announced:
+                announced.add(message)
+                print(message, file=sys.stderr, flush=True)
+        return kept
 
     async def _run() -> dict[str, np.ndarray]:
         await model.warmup()
-        captured = await model.capture(input_ids, wanted) if wanted else {}
+        servable = _servable(wanted)
+        captured = await model.capture(input_ids, servable) if servable else {}
         arrays: dict[str, np.ndarray] = {}
         d_model = _d_model(hf_id)
         d_model_points = _d_model_points()

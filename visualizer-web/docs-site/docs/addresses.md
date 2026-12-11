@@ -55,9 +55,9 @@ legacy `"resid_post:5"` spelling raises too.
 Only unreserved URL characters are emitted, so an address needs no escaping in a query string, no
 quoting in a shell, and is a legal filename everywhere.
 
-## The 34 points
+## The 41 points
 
-27 on every model, and 7 more that need a hyper-connection trunk. Width is what the last axis
+27 on every model, and 14 more that need a hyper-connection trunk or a looped one. Width is what the last axis
 counts.
 
 | point                       | width                   | what it is                                                        |
@@ -117,6 +117,25 @@ activations, so they capture but refuse a steer.
 Note that `resid_streams` and the `stream` coordinate say different things. `resid_streams.5` is
 the whole stack, `[tokens, streams, d_model]`; `resid_post.5.stream-2` qualifies a residual point
 with one stream and is eager-only.
+
+## Points on a looped trunk
+
+Inkling 2 Mini runs its layers 6–17 three times per forward. On a looped model every layer index is a
+visit in forward order, so each pass has its own address: `attn_out.22` is layer 10 on the second
+pass, and `model.visit(10, 1)` returns 22. These seven rows exist only on such a model.
+
+| point         | width     | what it is                                                     |
+| ------------- | --------- | -------------------------------------------------------------- |
+| `q_in`        | `d_model` | what the query projection reads                                |
+| `k_in`        | `d_model` | what the key projection reads                                  |
+| `v_in`        | `d_model` | what the value projection reads                                |
+| `q_message`   | `d_model` | what the previous loop pass sends the query input              |
+| `k_message`   | `d_model` | the same for the key input                                     |
+| `v_message`   | `d_model` | the same for the value input                                   |
+| `mlp_message` | `d_model` | the same for the MLP input                                     |
+
+The three inputs are the same tensor on a layer with one attention input. The messages exist only on
+loop passes after the first. All seven are capture-only.
 
 ## Which backend serves which
 

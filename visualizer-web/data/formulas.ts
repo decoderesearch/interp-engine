@@ -245,6 +245,28 @@ export function formulaFor(
           : undefined,
       };
 
+    // --- Inkling 2: block attention residuals and the looped core ---
+    case "q_in":
+    case "k_in":
+    case "v_in": {
+      const role = point[0];
+      return {
+        expr: has("looped_core")
+          ? `${point} = norm(block_mix_${role}(earlier blocks) + gate_${role}(${role}_message))`
+          : `${point} = norm(block_mix_${role}(earlier blocks))`,
+        note: "A sliding-window layer has one attention input, so all three are the same tensor there.",
+      };
+    }
+
+    case "q_message":
+    case "k_message":
+    case "v_message":
+    case "mlp_message":
+      return {
+        expr: `${point} = block_mix(the previous pass's block states)`,
+        note: "Taken before the learned gate. The first pass has no previous one, so it has no message.",
+      };
+
     // --- DeepSeek-V4 hyper-connections ---
     case "resid_streams":
       return {

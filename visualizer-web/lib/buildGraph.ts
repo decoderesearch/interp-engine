@@ -105,6 +105,22 @@ const LINEAR_LAYER_REFUSAL =
 /** Three linear-attention layers per softmax one, as on Qwen3-Next. */
 const HYBRID_PERIOD = 4;
 
+/**
+ * How many times the looped core runs. Inkling 2 runs its middle layers three
+ * times; the diagram keeps that count and scales the core with the layer slider.
+ */
+const LOOP_PASSES = 3;
+
+const LOOP_MESSAGE_REFUSAL =
+  "No earlier pass sends a message here: messages exist only on loop passes after the first.";
+
+const LOOP_MESSAGES = new Set([
+  "q_message",
+  "k_message",
+  "v_message",
+  "mlp_message",
+]);
+
 /** Points that only exist where the layer runs real softmax attention. */
 const SOFTMAX_ONLY = new Set([
   "q_norm_in",
@@ -128,7 +144,13 @@ function successorsFor(parallel: boolean): Record<PointName, PointName[]> {
   const attn: Record<PointName, PointName[]> = {
     attn_stream_mix: ["attn_stream_collapse"],
     attn_stream_collapse: ["attn_in"],
-    attn_in: ["q_norm_in", "k_norm_in", "value"],
+    attn_in: ["q_in", "k_in", "v_in"],
+    q_message: ["q_in"],
+    k_message: ["k_in"],
+    v_message: ["v_in"],
+    q_in: ["q_norm_in"],
+    k_in: ["k_norm_in"],
+    v_in: ["value"],
     q_norm_in: ["q_norm_out"],
     q_norm_out: ["attn_scores"],
     k_norm_in: ["k_norm_out"],
@@ -144,6 +166,7 @@ function successorsFor(parallel: boolean): Record<PointName, PointName[]> {
   const mlp: Record<PointName, PointName[]> = {
     mlp_stream_mix: ["mlp_stream_collapse"],
     mlp_stream_collapse: ["mlp_in"],
+    mlp_message: ["mlp_in"],
     mlp_in: ["mlp_pre", "mlp_pre_linear", "router_logits"],
     mlp_pre: ["mlp_act"],
     mlp_pre_linear: ["mlp_act"],
@@ -273,11 +296,15 @@ export function buildGraph({
 
   let previousExits: GraphNode[] = [embed];
 
-  for (let layer = 0; layer < dims.layers; layer += 1) {
+  const visits = visitPlan(dims, traits);
+  for (const [layer, visit] of visits.entries()) {
+    const physical = visit.layer;
     const built = buildLayer(ctx, {
       layer,
-      kind: kinds[layer],
-      isMoe: moe[layer],
+      physical,
+      pass: visit.pass,
+      kind: kinds[physical],
+      isMoe: moe[physical],
       parallel: plan.parallel,
       x0: x,
     });
@@ -288,8 +315,9 @@ export function buildGraph({
 
     bands.push({
       index: layer,
-      kind: kinds[layer],
-      isMoe: moe[layer],
+      kind: kinds[physical],
+      isMoe: moe[physical],
+      ...(traits.has("looped_core") ? { loop: visit } : {}),
       x,
       width: built.width,
     });
@@ -393,7 +421,12 @@ function routingRows(union: Set<TraitId>): {
 }
 
 interface LayerPlan {
+  /** The index the layer is addressed by: the visit, on a looped trunk. */
   layer: number;
+  /** The physical layer whose weights run here, which is what MoE and attention kind follow. */
+  physical: number;
+  /** Which pass of the looped core this is, or null outside it. */
+  pass: number | null;
   kind: LayerKind;
   /** Whether *this* side runs a sparse block here. */
   isMoe: boolean;
@@ -402,13 +435,13 @@ interface LayerPlan {
 }
 
 function buildLayer(ctx: Ctx, plan: LayerPlan): BuiltLayer {
-  const { layer, isMoe, parallel, x0 } = plan;
+  const { layer, physical, isMoe, parallel, x0 } = plan;
   const linear = plan.kind === "linear_attention";
 
   // Every point that could sit in this block is listed, and `reserve` keeps
   // the ones some side actually has. The sparse and dense MLP wirings share
   // their two columns, so a dense block and a sparse one stay in step.
-  const attnStages = reserve(ctx, layer, [
+  const attnStages = reserve(ctx, physical, [
     // The stack sits on the spine, inside the band its own streams are drawn in:
     // it is the same tensor they are slices of, one column along so that the
     // gather is a shape the eye can follow rather than a node on top of a node.
@@ -416,6 +449,16 @@ function buildLayer(ctx: Ctx, plan: LayerPlan): BuiltLayer {
     [{ point: "attn_stream_mix", row: -2 }],
     [{ point: "attn_stream_collapse", row: -1 }],
     [{ point: "attn_in", row: -1 }],
+    [
+      { point: "q_message", row: -4 },
+      { point: "k_message", row: -3 },
+      { point: "v_message", row: -2 },
+    ],
+    [
+      { point: "q_in", row: -4 },
+      { point: "k_in", row: -3 },
+      { point: "v_in", row: -2 },
+    ],
     [
       { point: "q_norm_in", row: -4 },
       { point: "k_norm_in", row: -3 },
@@ -435,9 +478,10 @@ function buildLayer(ctx: Ctx, plan: LayerPlan): BuiltLayer {
   ]);
 
   const routing = routingRows(ctx.union);
-  const mlpStages = reserve(ctx, layer, [
+  const mlpStages = reserve(ctx, physical, [
     [{ point: "mlp_stream_mix", row: 2 }],
     [{ point: "mlp_stream_collapse", row: 1 }],
+    [{ point: "mlp_message", row: 2 }],
     [{ point: "mlp_in", row: 1 }],
     [
       { point: "router_logits", row: routing.logits },
@@ -490,7 +534,11 @@ function buildLayer(ctx: Ctx, plan: LayerPlan): BuiltLayer {
   for (const [point, { col: c, row }] of placed) {
     if (!exists(point, ctx, isMoe)) continue;
     const refusal =
-      linear && SOFTMAX_ONLY.has(point) ? LINEAR_LAYER_REFUSAL : null;
+      linear && SOFTMAX_ONLY.has(point)
+        ? LINEAR_LAYER_REFUSAL
+        : LOOP_MESSAGES.has(point) && !(plan.pass !== null && plan.pass > 0)
+          ? LOOP_MESSAGE_REFUSAL
+          : null;
     const x = x0 + c * COL_W;
     const made =
       isTrunk(point) && ctx.streams > 1
@@ -693,6 +741,13 @@ function rowFanouts(
     out.set(-3, kv);
     out.set(-4, dims.heads);
   }
+  // The split attention inputs (and their loop messages) are one d_model vector each, on the rows
+  // the query, key and value branches take. Claimed here so a family without QK-norm still gives
+  // those rows an offset.
+  if (traits.has("block_attn_residuals") || traits.has("looped_core")) {
+    for (const row of [-2, -3, -4])
+      out.set(row, Math.max(out.get(row) ?? 0, 1));
+  }
 
   const sparse = traits.has("moe");
   const beside = traits.has("dense_mlp_beside_experts");
@@ -743,6 +798,36 @@ function fanoutFor(spec: PointSpec, ctx: Ctx): number {
 }
 
 // --- layer sequencing -------------------------------------------------------
+
+/**
+ * The layers in the order the forward pass runs them, one entry per visit.
+ *
+ * On an ordinary trunk that is each layer once. On a looped one the middle of
+ * the stack runs `LOOP_PASSES` times, and interp-engine numbers every run as a
+ * layer of its own, so the diagram unrolls it the same way: Inkling 2's 24
+ * layers are 48 visits. The slider has no checkpoint to read, so the split is a
+ * convention in Inkling's proportions: a quarter of the stack before the core
+ * and a quarter after it, each at least one layer.
+ */
+function visitPlan(
+  dims: Dimensions,
+  traits: Set<TraitId>,
+): { layer: number; pass: number | null }[] {
+  const n = dims.layers;
+  if (!traits.has("looped_core") || n < 3) {
+    return Array.from({ length: n }, (_, layer) => ({ layer, pass: null }));
+  }
+  const edge = Math.max(1, Math.floor(n / 4));
+  const out: { layer: number; pass: number | null }[] = [];
+  for (let layer = 0; layer < edge; layer += 1) out.push({ layer, pass: null });
+  for (let pass = 0; pass < LOOP_PASSES; pass += 1) {
+    for (let layer = edge; layer < n - edge; layer += 1)
+      out.push({ layer, pass });
+  }
+  for (let layer = n - edge; layer < n; layer += 1)
+    out.push({ layer, pass: null });
+  return out;
+}
 
 function layerKinds(dims: Dimensions, traits: Set<TraitId>): LayerKind[] {
   return Array.from({ length: dims.layers }, (_, i) => {

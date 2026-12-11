@@ -16,6 +16,13 @@ from comparison.spec import MODELS, PROMPT, layers_for, load_sweep
 
 
 def _n_layers(config) -> int:
+    """How many layer indices the trunk addresses: its visits on a looped trunk, where the core's
+    layers run more than once and each run has an index of its own (`interp_engine.loop`)."""
+    from interp_engine.loop import loop_plan
+
+    plan = loop_plan(config)
+    if plan is not None:
+        return plan.n_visits
     for attr in ("num_hidden_layers", "n_layer"):
         v = getattr(config, attr, None)
         if v:

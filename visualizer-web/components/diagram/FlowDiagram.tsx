@@ -54,7 +54,12 @@ const KIND_LABEL: Record<LayerBand["kind"], string | null> = {
 
 /** What is worth saying about a band beyond its number. Often nothing. */
 function bandDetail(band: LayerBand): string {
-  return [KIND_LABEL[band.kind], band.isMoe ? "moe" : null]
+  const loop = band.loop
+    ? band.loop.pass === null
+      ? `layer ${band.loop.layer}`
+      : `layer ${band.loop.layer}, pass ${band.loop.pass}`
+    : null;
+  return [loop, KIND_LABEL[band.kind], band.isMoe ? "moe" : null]
     .filter(Boolean)
     .join(" · ");
 }
@@ -76,7 +81,6 @@ interface Props {
   /** Which architecture this pane draws, and under which traits. */
   graph: Graph;
   traits: Set<TraitId>;
-  totalLayers: number;
   /**
    * A checkpoint of the architecture this pane draws, for the snippets in the
    * hover card to load. Absent while the traits match no named family, where
@@ -111,7 +115,6 @@ export function FlowDiagram({
   state,
   graph,
   traits,
-  totalLayers,
   hfId,
   pane = 0,
   lead = false,
@@ -534,7 +537,7 @@ export function FlowDiagram({
       {scrubber && !narrow && (
         <Scrubber
           graph={graph}
-          totalLayers={totalLayers}
+          totalLayers={graph.layers.length}
           scrollLeft={view.left}
           viewportWidth={view.width}
           onScrollTo={scrollTo}
