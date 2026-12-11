@@ -32,6 +32,7 @@ import torch.nn as nn
 
 from interp_engine import facts
 from interp_engine.facts import resolve_facts
+from interp_engine.loop import LoopPlan, loop_plan
 
 
 class ModuleNotFound(AttributeError):
@@ -193,6 +194,9 @@ class LayerSlot:
     block: int
     slot: int = 0
     of: int = 1
+    #: Which call of ``block`` this is within one forward: 0 everywhere but a looped trunk, where a
+    #: core layer runs once per pass and pass ``p`` is its ``p``-th call (see :mod:`interp_engine.loop`).
+    occurrence: int = 0
 
     @property
     def is_first_in_block(self) -> bool:
@@ -348,6 +352,8 @@ class ArchSpec:
     # The flattened layer order: one entry per sublayer execution, in forward order. Identity on
     # every architecture whose blocks run one pair each, which is almost all of them.
     layer_slots: tuple[LayerSlot, ...] = ()
+    # The visit order of a looped trunk (Inkling 2), or None on every ordinary one.
+    loop: LoopPlan | None = None
 
     # --- flattened layer indexing --------------------------------------------
     def slot_for(self, layer: int) -> LayerSlot:
@@ -1175,6 +1181,12 @@ def resolve_arch(model: nn.Module, config: Any) -> ArchSpec:
     # layer count on the hundreds of architectures where there was never a disagreement.
     layer_slots = _build_layer_slots(list(layers))
     n_layers = len(layer_slots) if layer_slots and layer_slots[0].of > 1 else model_facts.n_layers
+    # A looped trunk flattens the same way, by execution: a core layer that runs once per pass holds
+    # one position per pass, and the occurrence says which of its calls in a forward that is.
+    loop = loop_plan(config, n_blocks=len(layers))
+    if loop is not None:
+        layer_slots = tuple(LayerSlot(block=block, occurrence=pass_) for block, pass_ in loop.visits)
+        n_layers = loop.n_visits
 
     # --- quirks: static hints merged with the config-derived facts ---
     hints = KNOWN_QUIRKS.get(architecture, {})
@@ -1256,4 +1268,5 @@ def resolve_arch(model: nn.Module, config: Any) -> ArchSpec:
         v_head_dim=model_facts.v_head_dim,
         first_kv_shared_layer=model_facts.first_kv_shared_layer,
         layer_slots=layer_slots,
+        loop=loop,
     )

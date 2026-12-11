@@ -63,6 +63,7 @@ from interp_engine.vllm_capture._tree import (
 from interp_engine.vllm_capture.attn import _attn_op_module, _attn_sinks
 from interp_engine.vllm_capture.capture import worker_addresses
 from interp_engine.vllm_capture.graphs import graph_debug, refuse_writes_reason
+from interp_engine.vllm_capture.loop import gate, layer_at
 from interp_engine.vllm_capture.mhc import mhc_taps, require_available, require_steerable
 from interp_engine.vllm_capture.steering import _make_steer_modifiers
 
@@ -459,12 +460,13 @@ def _install_hook(worker: object, demux: _Demux, site: Address):
         # found by walking the trunk instead of by indexing into it. The hook factory still comes
         # from the same table as every other point, so the two cannot drift apart.
         return _resolve_global_module(model, name).register_forward_hook(_DEMUX_OUT_HOOKS[name](demux, site))
-    # ModuleList stubs type elements loosely; these are always nn.Module decoder layers.
-    L = cast(torch.nn.Module, layers[layer])
+    # ModuleList stubs type elements loosely; these are always nn.Module decoder layers. On a looped
+    # trunk `layer` is a visit, and every hook below is gated to it (a no-op elsewhere).
+    L = cast(torch.nn.Module, layer_at(model, layer, layers))
     # The q/k/v the pattern recompute reads, at the attention op itself. Not a canonical point --
     # it is an input to one -- so it has no row in the point table and no `_resolve_module` branch.
     if name == "attn":
-        return _attn_op_module(L).register_forward_pre_hook(_mk_attn_hook(demux, site))
+        return _attn_op_module(L).register_forward_pre_hook(gate(L, _mk_attn_hook(demux, site)))
     mhc = _DEMUX_MHC_HOOKS.get(name)
     if mhc is not None:
         # Not a module hook: the tap is on the mHC kernel function the layer calls, and the handle it
@@ -477,16 +479,18 @@ def _install_hook(worker: object, demux: _Demux, site: Address):
     derive = fused_qk_norm_derivation(L, name)
     if derive is not None:
         # An output hook whichever table the point's own module would have put it in.
-        return resolve_capture_module(model, L, name).register_forward_hook(_mk_derived_out_hook(demux, site, derive))
+        return resolve_capture_module(model, L, name).register_forward_hook(
+            gate(L, _mk_derived_out_hook(demux, site, derive))
+        )
     pre = _DEMUX_PRE_HOOKS.get(name)
     if pre is not None:
         module = resolve_capture_module(model, L, name)
         if name in _KWARG_INPUT_POINTS:
-            return module.register_forward_pre_hook(pre(demux, site), with_kwargs=True)
-        return module.register_forward_pre_hook(pre(demux, site))
+            return module.register_forward_pre_hook(gate(L, pre(demux, site)), with_kwargs=True)
+        return module.register_forward_pre_hook(gate(L, pre(demux, site)))
     out = _DEMUX_OUT_HOOKS.get(name)
     if out is not None:
-        return resolve_capture_module(model, L, name).register_forward_hook(out(demux, site))
+        return resolve_capture_module(model, L, name).register_forward_hook(gate(L, out(demux, site)))
     raise ValueError(f"Unsupported demux hook point {name!r}")
 
 
@@ -600,7 +604,7 @@ def _refuse_unreachable_resid_mid_steer(worker: object, layer: int) -> None:
     error reaches the caller. A forward hook cannot refuse -- raising there takes the worker down.
     """
     model = _worker_model(worker)
-    module = resolve_capture_module(model, cast(torch.nn.Module, _get_layers(model)[layer]), "resid_mid")
+    module = resolve_capture_module(model, cast(torch.nn.Module, layer_at(model, layer)), "resid_mid")
     if "residual" not in inspect.signature(module.forward).parameters:
         raise ValueError(
             f"cannot steer resid_mid on layer {layer}: {type(module).__name__} takes the residual "
@@ -662,7 +666,7 @@ def _write_site(worker: object, spec: dict) -> Address:
         _refuse_unreachable_resid_mid_steer(worker, layer)
     # A point recomputed off the qkv projection is a copy the model never reads (see
     # `_mk_derived_out_hook`), so the write is refused where the error reaches the caller.
-    fused = fused_qk_norm_write_reason(cast(torch.nn.Module, _get_layers(_worker_model(worker))[layer]), point)
+    fused = fused_qk_norm_write_reason(cast(torch.nn.Module, layer_at(_worker_model(worker), layer)), point)
     if fused is not None:
         raise ValueError(f"cannot steer {point!r} on layer {layer}: {fused}")
     if point in MHC_KERNEL_POINTS:

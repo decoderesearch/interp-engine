@@ -480,7 +480,18 @@ def steer(
     # whichever stream ran last.
     grouped: dict[tuple[int, str, int | None], list[SteerSpec]] = {}
     modules: dict[tuple[int, str, int | None], torch.nn.Module] = {}
+    loop = getattr(getattr(model, "arch", None), "loop", None)
     for eager_spec in eager_specs:
+        if loop is not None and eager_spec.layer is not None:
+            # A core layer's module runs once per pass, so a hook there would steer every pass rather
+            # than the one visit the layer index names.
+            slot = model.arch.slot_for(eager_spec.layer)  # pyright: ignore[reportAttributeAccessIssue]
+            if loop.in_core(slot.block):
+                raise ValueError(
+                    f"cannot steer {eager_spec.point} at {loop.describe(eager_spec.layer)}: steering a "
+                    "single pass of a looped layer is not supported yet. Layers outside the loop core "
+                    "can be steered."
+                )
         module, point = _resolve_write(model, eager_spec)
         assert point in ("input", "output"), f"Steering expects an input/output hook point, got {point!r}"
         key = (id(module), point, eager_spec.stream)

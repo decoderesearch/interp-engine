@@ -37,6 +37,7 @@ from interp_engine.autograd_support import GradSupport, vllm_grad_support
 from interp_engine.describe import describe_model
 from interp_engine.directions import check_directions, project_by_capture, to_wire
 from interp_engine.dispatch import refuse
+from interp_engine.loop import LoopPlan, loop_plan, visit_index
 from interp_engine.notebook_stdout import ensure_stdout_descriptor
 from interp_engine.points import Scope, d_model_wide, hyper_connection_names, point_spec, refusal_reasons
 from interp_engine.points import steer_refusal_reason as points_steer_refusal
@@ -898,6 +899,27 @@ def _why_not_steerable(name: str) -> str:
     return f"this backend does not capture it either, so there is nothing to write:\n{refusal_reasons([name])}"
 
 
+def _read_loop_plan(hf_model_id: str, trust_remote_code: bool, n_blocks: int) -> LoopPlan | None:
+    from transformers import AutoConfig
+
+    try:
+        cfg = AutoConfig.from_pretrained(hf_model_id, trust_remote_code=trust_remote_code)
+    except Exception:  # noqa: BLE001 - an unreadable config was already reported by the caller's own read
+        return None
+    return loop_plan(cfg, n_blocks=n_blocks)
+
+
+def _refuse_looped_steer(specs: Sequence[dict], loop: LoopPlan | None) -> None:
+    """Steering a looped model is not supported yet: a core layer's hooks see every pass."""
+    if loop is None or not specs:
+        return
+    raise ValueError(
+        "steering a looped model is not supported yet on the vLLM backends: its core layers run once per "
+        f"pass (layers {loop.core_start}-{loop.core_end - 1}, {loop.passes} passes), and a write would land on "
+        "every pass rather than the visit its layer index names. Capture is supported."
+    )
+
+
 def _validate_steer_points(specs: Sequence[dict], basis: ResidualBasis | None = None) -> None:
     """Check a flattened steer against what this backend and this model can be written at.
 
@@ -1140,11 +1162,13 @@ class VLLMModel:
             max_loras=max_loras,
         )
         self._max_num_seqs_pinned = "max_num_seqs" in (extra_vllm_kwargs or {})
+        # A looped trunk (Inkling 2) runs its core layers once per pass; its layer indices are visits.
+        self.loop = _read_loop_plan(hf_model_id, trust_remote_code, self.num_hidden_layers)
         facts = read_residual_facts(hf_model_id, trust_remote_code)
         self._attn_dims = read_attn_dims(hf_model_id, trust_remote_code)
         reads, writes, graph = resolve_static_points(
             static_points,
-            n_layers=self.num_hidden_layers,
+            n_layers=self.n_layers,
             n_streams=int(facts["n_residual_streams"] or 1),
             static_writes=static_writes,
             enforce_eager=enforce_eager,
@@ -1363,7 +1387,7 @@ class VLLMModel:
         facts = read_residual_facts(self.hf_model_id, getattr(self, "_trust_remote_code", True))
         reads, writes, graph = resolve_static_points(
             static_points,
-            n_layers=self.num_hidden_layers,
+            n_layers=self.n_layers,
             n_streams=int(facts["n_residual_streams"] or 1),
             static_writes=static_writes,
         )
@@ -1515,7 +1539,7 @@ class VLLMModel:
             if spec is not None and spec.scope is not Scope.LAYER:
                 out.append(name)
             else:
-                out.extend(f"{name}.{layer}" for layer in range(int(self.num_hidden_layers)))
+                out.extend(f"{name}.{layer}" for layer in range(int(self.n_layers)))
         return out
 
     async def _self_test_static(self, token_ids: Sequence[int]) -> None:
@@ -1593,7 +1617,13 @@ class VLLMModel:
 
     @property
     def n_layers(self) -> int:
-        return self.num_hidden_layers
+        """Addressable layers: the decoder layers, or on a looped trunk every visit of them."""
+        loop = getattr(self, "loop", None)
+        return loop.n_visits if loop is not None else self.num_hidden_layers
+
+    def visit(self, layer: int, pass_: int = 0) -> int:
+        """The layer index that addresses physical ``layer`` on loop pass ``pass_``. See :mod:`interp_engine.loop`."""
+        return visit_index(getattr(self, "loop", None), layer, pass_, self.num_hidden_layers)
 
     @property
     def d_model(self) -> int:
@@ -1755,7 +1785,22 @@ class VLLMModel:
         )
 
     def _require_capture_points(self, pts: Sequence[str], what: str) -> None:
-        """Allow capture when hooks run, or when every requested point is declared."""
+        """Allow capture when hooks run, or when every requested point is declared.
+
+        A layer past the end is refused here, before any RPC: raised inside the worker it would
+        take the engine core down with it rather than come back as a refusal.
+        """
+        for p in pts if getattr(self, "num_hidden_layers", None) is not None else ():
+            if bad_layer := layer_out_of_range(to_address(p), self.n_layers):
+                raise ValueError(f"{what}: {bad_layer}")
+        if getattr(self, "loop", None) is not None:
+            mids = sorted({str(to_address(p)) for p in pts if to_address(p).name == "resid_mid"})
+            if mids:
+                raise ValueError(
+                    f"{what}: {', '.join(mids)} cannot be served on this looped model: its MLP reads a mix of "
+                    "earlier block states rather than one residual after attention. resid_pre, resid_post "
+                    "and the sublayer points are served."
+                )
         if self.hooks_available:
             return
         reads = getattr(self, "_static_reads", frozenset())
@@ -1849,6 +1894,7 @@ class VLLMModel:
 
         specs = steering_spec_to_worker_specs(steering_spec)
         _validate_steer_points(specs, self._basis_if_loaded())
+        _refuse_looped_steer(specs, getattr(self, "loop", None))
         return specs
 
     async def _register_static_write(
@@ -3443,6 +3489,7 @@ class VLLMModel:
         (list[float]), "coeff"}``. Clear with :meth:`clear_steering`.
         """
         _validate_steer_points(specs, self._basis_if_loaded())
+        _refuse_looped_steer(specs, getattr(self, "loop", None))
         self._require_static_writes(specs, "Steering")
         await self._ensure_engine()
         if self._use_static_writes():

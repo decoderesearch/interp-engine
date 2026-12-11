@@ -31,6 +31,7 @@ from interp_engine.vllm_capture._tree import (
     resolve_capture_module,
     scale_capture,
 )
+from interp_engine.vllm_capture.loop import gate, layer_at
 from interp_engine.vllm_capture.mhc import mhc_taps, require_available
 
 # --- worker-side entry points (run via collective_rpc) -----------------------
@@ -94,7 +95,7 @@ def worker_resolvable_points(worker: object, points: list[str]) -> dict[str, str
             elif address.layer is None:
                 _resolve_global_module(model, address.name)
             else:
-                resolve_capture_module(model, layers[address.layer], address.name)
+                resolve_capture_module(model, layer_at(model, address.layer, layers), address.name)
         except (RuntimeError, AttributeError, ValueError, IndexError) as exc:
             out[key] = f"{type(exc).__name__}: {exc}"
         else:
@@ -105,7 +106,7 @@ def worker_resolvable_points(worker: object, points: list[str]) -> dict[str, str
 def _refuse_absent(model: torch.nn.Module, layers: torch.nn.ModuleList, address: Address) -> None:
     """Raise if this layer does not carry ``address``'s point at all -- the mHC-kernel counterpart of
     the check :func:`resolve_capture_module` folds into module resolution."""
-    layer = layers[address.layer] if address.layer is not None else None
+    layer = layer_at(model, address.layer, layers) if address.layer is not None else None
     reason = absent_point_reason(model, address.name, layer)
     if reason is not None:
         raise ValueError(f"vLLM capture point {address.name!r} is not present on this model: {reason}")
@@ -136,11 +137,12 @@ def worker_install_capture(worker: object, points: list[str], accumulate: bool =
             recorder = _make_tensor_recorder(store, key, accumulate, address.stream)
             handles.append(mhc_taps(worker).add(address.replace(stream=None), recorder))
             continue
+        layer = layer_at(model, address.layer, layers) if address.layer is not None else None
         try:
-            if address.layer is None:
+            if layer is None:
                 module = _resolve_global_module(model, name)
             else:
-                module = resolve_capture_module(model, layers[address.layer], name)
+                module = resolve_capture_module(model, layer, name)
         except (RuntimeError, AttributeError) as exc:
             # The resolver's message names the *module* it looked for, which does not say which of
             # a dozen requested addresses brought the whole install down. Ask
@@ -148,26 +150,32 @@ def worker_install_capture(worker: object, points: list[str], accumulate: bool =
             raise type(exc)(f"cannot capture {key}: {exc}") from exc
         # A point computed from the module's output rather than read off it, so it is an output hook
         # whichever side the point's own module would have been read from.
-        derive = fused_qk_norm_derivation(layers[address.layer], name) if address.layer is not None else None
+        derive = fused_qk_norm_derivation(layer, name) if layer is not None else None
+        # On a looped trunk a core layer's sublayers run once per pass; `gate` keeps the hook to the
+        # one visit this address names. A no-op everywhere else.
         if derive is not None:
             handles.append(
                 module.register_forward_hook(
-                    _make_output_hook(store, key, name, accumulate, address.stream, derive=derive)
+                    gate(layer, _make_output_hook(store, key, name, accumulate, address.stream, derive=derive))
                 )
             )
         elif name in _KWARG_INPUT_POINTS:
             handles.append(
                 module.register_forward_pre_hook(
-                    _make_kwarg_pre_hook(store, key, accumulate, address.stream), with_kwargs=True
+                    gate(layer, _make_kwarg_pre_hook(store, key, accumulate, address.stream)), with_kwargs=True
                 )
             )
         elif name in _INPUT_POINTS:
             handles.append(
-                module.register_forward_pre_hook(_make_pre_hook(store, key, name, accumulate, address.stream))
+                module.register_forward_pre_hook(
+                    gate(layer, _make_pre_hook(store, key, name, accumulate, address.stream))
+                )
             )
         else:
             handles.append(
-                module.register_forward_hook(_make_output_hook(store, key, name, accumulate, address.stream))
+                module.register_forward_hook(
+                    gate(layer, _make_output_hook(store, key, name, accumulate, address.stream))
+                )
             )
     worker._np_capture = (store, handles)  # type: ignore[attr-defined]
 

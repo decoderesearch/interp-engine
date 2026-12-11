@@ -963,27 +963,3 @@ def test_a_fused_qkv_with_no_stated_geometry_on_the_transformers_backend_is_refu
     native = nn.Module()
     native.attention = _QKVLinear(D_MODEL, heads=N_HEADS, kv_heads=N_HEADS, head_size=HEAD_DIM)
     assert _unsliced_fused_value_reason(native, "value") is None, "a vLLM-native layer states its geometry"
-
-
-def test_a_looped_trunk_refuses_the_residual_and_the_looped_core(monkeypatch):
-    """Inkling 2 runs layers 6-17 three times per forward from its own visit loop. vLLM never calls a
-    decoder layer there, so a residual tap read zeros on vllm-static, and a sublayer in the core fires
-    once per pass, which a static buffer silently overwrites. Both are refused; a sublayer outside the
-    core is still served."""
-    from interp_engine.vllm_capture import _tree
-
-    layers = nn.ModuleList(nn.Module() for _ in range(24))
-    config = SimpleNamespace(
-        text_config=SimpleNamespace(loop_config={"core_start": 6, "core_end": 18, "num_passes": 3})
-    )
-    monkeypatch.setattr(_tree, "_trunk_config", lambda _model: config)
-    monkeypatch.setattr(_tree, "_get_layers", lambda _model: layers)
-    model = nn.Module()
-
-    assert "visit loop" in _tree._looped_trunk_reason(model, "resid_post", layers[3])
-    assert "looped core" in _tree._looped_trunk_reason(model, "attn_out", layers[10])
-    assert _tree._looped_trunk_reason(model, "attn_out", layers[3]) is None
-    assert _tree._looped_trunk_reason(model, "mlp_out", layers[20]) is None
-
-    monkeypatch.setattr(_tree, "_trunk_config", lambda _model: SimpleNamespace())
-    assert _tree._looped_trunk_reason(model, "resid_post", layers[10]) is None, "an ordinary trunk is untouched"

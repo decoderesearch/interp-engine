@@ -18,6 +18,7 @@ import torch
 from interp_engine import facts
 from interp_engine.address import parse_address
 from interp_engine.points import mhc_coefficient_names, vllm_hookable
+from interp_engine.vllm_capture.loop import LoopVisit, layer_at, loop_model
 
 # Which side of the module each point is read from, on *vLLM's* tree. Per-backend by nature: this
 # is where the fused engine differs from eager, since vLLM folds the residual add into the norm and
@@ -350,7 +351,7 @@ def capture_scale(model: torch.nn.Module, name: str, layer: int | None) -> float
     if name == "embeddings":
         return _embedding_normalizer(model)
     attn_scale, mlp_scale = facts.residual_multipliers(
-        _trunk_config(model), _get_layers(model)[layer] if layer is not None else None
+        _trunk_config(model), layer_at(model, layer) if layer is not None else None
     )
     return attn_scale if name == "attn_out_post" else mlp_scale
 
@@ -896,53 +897,28 @@ def _unsliced_fused_value_reason(layer: torch.nn.Module | None, name: str) -> st
     )
 
 
-def _loop_config(model: torch.nn.Module) -> tuple[int, int, int] | None:
-    """``(core_start, core_end, num_passes)`` of a looped trunk, or None on an ordinary one.
-
-    Inkling 2 (``Inkling2LoopForConditionalGeneration``) runs decoder layers ``core_start`` to
-    ``core_end - 1`` ``num_passes`` times per forward with shared weights, so one physical layer is
-    visited several times. Read from the trunk config or its ``text_config``, as a dict or an object.
-    """
-    cfg = _trunk_config(model)
-    for holder in (cfg, getattr(cfg, "text_config", None)):
-        loop = getattr(holder, "loop_config", None) if holder is not None else None
-        if loop is None:
-            continue
-        get = loop.get if isinstance(loop, dict) else (lambda key, _l=loop: getattr(_l, key, None))
-        start, end, passes = get("core_start"), get("core_end"), get("num_passes")
-        if isinstance(start, int) and isinstance(end, int) and isinstance(passes, int) and passes > 1:
-            return start, end, passes
-    return None
-
-
 def _looped_trunk_reason(model: torch.nn.Module, name: str, layer: torch.nn.Module | None) -> str | None:
-    """Why ``name`` cannot be served on a looped trunk, or None when it can.
+    """Why ``name`` cannot be served at this visit of a looped trunk, or None when it can.
 
-    Two failures, both silent without this. vLLM's looped model drives its layers from its own
-    (layer, pass) visit loop and never calls a decoder layer as a module, so a residual tap on the
-    layer reads nothing -- ``vllm-static`` returned all zeros for ``resid_post``. And a sublayer inside
-    the looped core fires once per pass: hooked capture caught that as too many rows, but a static
-    buffer is simply overwritten and hands back the last pass under the layer's name. Addressing each
-    visit separately (flattened forward order) is what would serve both; until then, refuse.
+    On a looped trunk every layer index is a visit (:mod:`interp_engine.loop`), resolved to a
+    :class:`~interp_engine.vllm_capture.loop.LoopVisit` by :func:`~interp_engine.vllm_capture.loop.layer_at`.
+    Its residual taps carry ``resid_pre`` and ``resid_post``; nothing carries the residual between the
+    attention and the MLP (the model forms it inside one fused kernel), nor the hyper-connection points.
+    A physical layer reaching this on a looped trunk means a caller indexed the layer list directly,
+    which would hook every pass at once, so it is refused rather than served wrong.
     """
-    loop = _loop_config(model)
-    if loop is None:
+    if layer is None or loop_model(model) is None:
         return None
-    start, end, passes = loop
-    if name in ("resid_pre", "resid_post", "resid_mid") or name in LAYER_RETURN_INDEX:
+    if not isinstance(layer, LoopVisit):
         return (
-            "this model runs its decoder layers from its own (layer, pass) visit loop and never calls a "
-            "layer as a module, so no residual-stream point can be tapped on it yet. Sublayer outputs "
-            f"('attn_out', 'mlp_out', ...) on layers outside {start}-{end - 1} are served."
+            "this model runs its core layers once per loop pass, and this point was resolved on the "
+            "physical layer rather than on one visit of it, so it would read every pass at once"
         )
-    if layer is not None:
-        index = next((i for i, m in enumerate(_get_layers(model)) if m is layer), None)
-        if index is not None and start <= index < end:
-            return (
-                f"layer {index} is inside this model's looped core (layers {start}-{end - 1} run {passes} "
-                "times per forward with shared weights), so it has one value per pass and this point "
-                "cannot yet address a single pass. Layers outside the core are served."
-            )
+    if name == "resid_mid" or name in LAYER_RETURN_INDEX:
+        return (
+            f"no module boundary carries {name!r} on this looped model: its MLP reads a mix of earlier block "
+            "states rather than one residual after attention. resid_pre, resid_post and the sublayer points are served."
+        )
     return None
 
 
@@ -1123,6 +1099,14 @@ def _resolve_module(layer: torch.nn.Module, name: str) -> torch.nn.Module:
     Answers only "which module would carry this", so callers want :func:`resolve_capture_module`,
     which also refuses the points the architecture does not have at all.
     """
+    if isinstance(layer, LoopVisit):
+        # A visit of a looped trunk: the residual is read off this visit's own taps, everything else
+        # off the physical layer (the caller gates those hooks to this visit).
+        if name == "resid_pre":
+            return layer.resid_in
+        if name == "resid_post":
+            return layer.resid_out
+        return _resolve_module(layer.physical, name)
     if name in ("resid_post", "resid_pre"):
         return layer
     # The MLP's mHC pair are elements of the layer's own return tuple rather than any submodule's
