@@ -3571,8 +3571,10 @@ class VLLMModel:
                 request_id=rid,
             )
         finally:
-            collect = ("collect_attn_request", (rid,)) if demuxed else ("collect_attn", ())
-            payloads = await asyncio.shield(self.engine.collective_rpc(collect[0], args=collect[1]))
+            if demuxed:
+                payloads = await asyncio.shield(self.engine.collective_rpc("collect_attn_request", args=(rid,)))
+            else:
+                payloads = await asyncio.shield(self.engine.collective_rpc("collect_attn"))
         p = payloads[0] if isinstance(payloads, list | tuple) else payloads
         for layer in layers:
             if attn_payload_key("scores", int(layer)) not in p:
