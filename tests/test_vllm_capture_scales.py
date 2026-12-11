@@ -166,3 +166,23 @@ def test_the_layer_of_the_address_is_the_layer_the_multiplier_is_read_from():
     t = torch.ones(2, D_MODEL)
     torch.testing.assert_close(scale_capture(model, "attn_out_post.0", t), t * 0.22)
     torch.testing.assert_close(scale_capture(model, "attn_out_post.1", t), t * 0.5)
+
+
+# --- an embedding norm kept beside the table ------------------------------------
+
+
+def test_an_embedding_norm_beside_the_table_is_what_the_point_hooks():
+    """Inkling 2 norms the embedding before the first layer. HF folds that norm into its embedding
+    module; vLLM keeps it as a sibling `embed_norm`, so the hook goes on the norm, not the table."""
+    from interp_engine.vllm_capture._tree import _worker_embeddings
+
+    trunk = _Trunk()
+    trunk.embed_norm = nn.LayerNorm(D_MODEL)
+    assert _worker_embeddings(_Root(trunk)) is trunk.embed_norm
+
+
+def test_without_an_embedding_norm_the_table_is_hooked():
+    from interp_engine.vllm_capture._tree import _worker_embeddings
+
+    trunk = _Trunk()
+    assert _worker_embeddings(_Root(trunk)) is trunk.embed_tokens

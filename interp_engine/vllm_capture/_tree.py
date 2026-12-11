@@ -284,7 +284,19 @@ def _worker_final_norm(model: torch.nn.Module) -> torch.nn.Module:
 
 
 def _worker_embeddings(model: torch.nn.Module) -> torch.nn.Module:
-    """The token-embedding module (``embed_tokens`` on Llama/Qwen; ``wte`` on GPT2)."""
+    """The module whose output enters the residual as the token embedding.
+
+    ``embed_tokens`` on Llama/Qwen and ``wte`` on GPT2. Where the trunk norms the embedding before the
+    first layer (Inkling 2's ``embed_norm``), it is that norm: HF folds the norm into its embedding
+    module, so the eager hook sees the normed vector, while vLLM keeps the norm as a sibling and
+    applies it in ``embed_input_ids``. Hooking ``embed_tokens`` there returned the raw table row.
+    """
+    for module in _walk_trunk(model):
+        if any(isinstance(getattr(module, name, None), torch.nn.Module) for name in _EMBED_ATTRS):
+            norm = getattr(module, "embed_norm", None)
+            if isinstance(norm, torch.nn.Module):
+                return norm
+            break
     return _first_trunk_submodule(model, _EMBED_ATTRS, "token embedding")
 
 
