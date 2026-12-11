@@ -16,11 +16,12 @@ Three pieces, all installed the first time a visit is asked for:
 * :func:`gate` makes a hook on a physical sublayer act only while its own visit runs, and
   :func:`visit_of` tells the static wrapper which visit a site belongs to.
 
-Only the hooked and static capture paths use this. Steering a looped model is refused by the client.
+Capture and steering both use it. The residual taps are read-only: a write there would be discarded.
 """
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable
 from typing import Any
 
@@ -28,11 +29,16 @@ import torch
 
 from interp_engine.loop import LoopPlan, loop_plan
 
-__all__ = ["LoopVisit", "current_visit", "gate", "layer_at", "loop_model", "visit_of"]
+__all__ = ["LOOP_TAP_NAMES", "LoopVisit", "current_visit", "gate", "layer_at", "loop_model", "visit_of"]
+
+#: The rows of `points.LOOP_POINTS`, each read off an identity tap the visit loop calls.
+LOOP_TAP_NAMES = ("q_in", "k_in", "v_in", "q_message", "k_message", "v_message", "mlp_message")
 
 #: The visit running right now on this worker, or None between visits. One worker process serves one
 #: model, and a forward runs its visits one after another, so a single slot is enough.
 _CURRENT: list[int | None] = [None]
+#: The :class:`LoopVisit` running now, for the taps called from inside the visit (attention inputs, messages).
+_CURRENT_VISIT: list[LoopVisit | None] = [None]
 
 
 class _ResidualTap(torch.nn.Module):
@@ -57,6 +63,8 @@ class LoopVisit(torch.nn.Module):
         self.pass_index = pass_
         self.resid_in = _ResidualTap()
         self.resid_out = _ResidualTap()
+        # The split attention inputs and loop messages (`points.LOOP_POINTS`), one identity tap each.
+        self.loop_taps = torch.nn.ModuleDict({name: _ResidualTap() for name in LOOP_TAP_NAMES})
 
     @property
     def physical(self) -> torch.nn.Module:
@@ -109,19 +117,83 @@ def _install(looped: torch.nn.Module, layers: torch.nn.ModuleList) -> list[LoopV
     def _run_layer(i: int, pass_idx: int, stack: torch.Tensor, num_blocks: int, *rest: Any, **kwargs: Any) -> Any:
         visit = visits[plan.visit(i, pass_idx)]
         _CURRENT[0] = visit.visit_index
+        _CURRENT_VISIT[0] = visit
         try:
             visit.resid_in(stack[num_blocks])
             done, outputs = original(i, pass_idx, stack, num_blocks, *rest, **kwargs)
             visit.resid_out(stack[done])
         finally:
             _CURRENT[0] = None
+            _CURRENT_VISIT[0] = None
         return done, outputs
+
+    for layer in layers:
+        attention = getattr(layer, "attention", None)
+        if isinstance(attention, torch.nn.Module):
+            attention.register_forward_pre_hook(_tap_attention_inputs)
+        elif callable(attention) and not getattr(attention, "_ie_wrapped", False):
+            # vLLM's Inkling layers define `attention` as a method, not a submodule, so there is no
+            # module to hook: shadow the bound method on the instance instead.
+            layer.__dict__["attention"] = _tapped_attention(attention)
+    _wrap_message_mix(looped)
 
     # A plain attribute shadows the method for `self._run_layer(...)` inside `forward`.
     looped.__dict__["_run_layer"] = _run_layer
     looped.__dict__["_ie_visits"] = visits
     looped.__dict__["_ie_plan"] = plan
     return visits
+
+
+def _tap_attention_inputs(_m: torch.nn.Module, args: tuple) -> None:
+    """Hand the running visit's ``q_in``/``k_in``/``v_in`` taps the inputs its attention was called with.
+
+    ``attention(positions, inputs, tau)``: ``inputs`` holds one normed input per projection, or one for
+    all three on a single-input layer. Returns None, so the call is untouched.
+    """
+    visit = _CURRENT_VISIT[0]
+    if visit is None or len(args) < 2:
+        return
+    inputs = args[1]
+    n = len(inputs)
+    taps = visit.loop_taps
+    for j, name in enumerate(("q_in", "k_in", "v_in")):
+        taps[name](inputs[j if j < n else 0])
+
+
+def _tapped_attention(original: Any) -> Any:
+    """``original`` (a layer's bound ``attention`` method), handing its inputs to the visit's taps first."""
+
+    def attention(*args: Any, **kwargs: Any) -> Any:
+        _tap_attention_inputs(None, args)  # pyright: ignore[reportArgumentType]
+        return original(*args, **kwargs)
+
+    attention._ie_wrapped = True  # pyright: ignore[reportFunctionMemberAccess]
+    return attention
+
+
+def _wrap_message_mix(looped: torch.nn.Module) -> None:
+    """Tap the loop messages, which the visit forms with one ``attn_res`` call and keeps as a local.
+
+    The only ``attn_res`` call inside a visit is the message mix (the block mixes run fused inside the
+    short convolutions), so the wrapper reads its result as the four messages, in query, key, value, MLP
+    order, whenever a visit is running. Installed once per module that defines the model.
+    """
+    module = sys.modules.get(type(looped).__module__)
+    original = getattr(module, "attn_res", None)
+    if module is None or not callable(original) or getattr(original, "_ie_wrapped", False):
+        return
+
+    def attn_res(*args: Any, **kwargs: Any) -> Any:
+        out = original(*args, **kwargs)
+        visit = _CURRENT_VISIT[0]
+        if visit is not None and isinstance(out, torch.Tensor) and out.shape[0] == 4:
+            taps = visit.loop_taps
+            for j, name in enumerate(("q_message", "k_message", "v_message", "mlp_message")):
+                taps[name](out[j])
+        return out
+
+    attn_res._ie_wrapped = True  # type: ignore[attr-defined]
+    module.attn_res = attn_res  # type: ignore[attr-defined]
 
 
 def layer_at(model: torch.nn.Module, index: int, layers: torch.nn.ModuleList | None = None) -> torch.nn.Module:

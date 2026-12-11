@@ -17,8 +17,8 @@ import torch
 
 from interp_engine import facts
 from interp_engine.address import parse_address
-from interp_engine.points import mhc_coefficient_names, vllm_hookable
-from interp_engine.vllm_capture.loop import LoopVisit, layer_at, loop_model
+from interp_engine.points import LOOP_MESSAGE_POINTS, mhc_coefficient_names, vllm_hookable
+from interp_engine.vllm_capture.loop import LOOP_TAP_NAMES, LoopVisit, layer_at, loop_model
 
 # Which side of the module each point is read from, on *vLLM's* tree. Per-backend by nature: this
 # is where the fused engine differs from eager, since vLLM folds the residual add into the norm and
@@ -34,6 +34,9 @@ _INPUT_POINTS = {
     "k_norm_in",
 }
 _OUTPUT_POINTS = {
+    # A looped trunk's split attention inputs and loop messages, each off an identity tap the visit loop
+    # calls (`vllm_capture.loop`), so its output is the tensor.
+    *LOOP_TAP_NAMES,
     "embeddings",
     "final_norm",
     "resid_post",
@@ -897,6 +900,10 @@ def _unsliced_fused_value_reason(layer: torch.nn.Module | None, name: str) -> st
     )
 
 
+#: Points a looped trunk's vLLM runner computes but never passes through a module call.
+_LOOP_UNREACHED = frozenset({"attn_out_post", "mlp_out_post", "router_logits"})
+
+
 def _looped_trunk_reason(model: torch.nn.Module, name: str, layer: torch.nn.Module | None) -> str | None:
     """Why ``name`` cannot be served at this visit of a looped trunk, or None when it can.
 
@@ -907,6 +914,8 @@ def _looped_trunk_reason(model: torch.nn.Module, name: str, layer: torch.nn.Modu
     A physical layer reaching this on a looped trunk means a caller indexed the layer list directly,
     which would hook every pass at once, so it is refused rather than served wrong.
     """
+    if name in LOOP_TAP_NAMES and loop_model(model) is None:
+        return f"{name!r} exists only on a looped trunk (Inkling 2), and this model has no visit loop"
     if layer is None or loop_model(model) is None:
         return None
     if not isinstance(layer, LoopVisit):
@@ -918,6 +927,18 @@ def _looped_trunk_reason(model: torch.nn.Module, name: str, layer: torch.nn.Modu
         return (
             f"no module boundary carries {name!r} on this looped model: its MLP reads a mix of earlier block "
             "states rather than one residual after attention. resid_pre, resid_post and the sublayer points are served."
+        )
+    if name in _LOOP_UNREACHED:
+        # Measured on Inkling 2 Mini under vLLM 0.35: the hooked engine never fired these, and the
+        # static one returned zeros (the post points) or a d_model tensor (the router).
+        return (
+            f"no module call carries {name!r} in vLLM's looped runner: the model forms it inside a fused "
+            "kernel, so a hook there never fires. The eager backend serves it."
+        )
+    if name in LOOP_MESSAGE_POINTS and layer.pass_index == 0:
+        return (
+            f"no {name} at visit {layer.visit_index} (layer {layer.layer_index}): a loop message exists only on "
+            "loop passes after the first, where the previous pass sends one"
         )
     return None
 
@@ -1106,6 +1127,8 @@ def _resolve_module(layer: torch.nn.Module, name: str) -> torch.nn.Module:
             return layer.resid_in
         if name == "resid_post":
             return layer.resid_out
+        if name in LOOP_TAP_NAMES:
+            return layer.loop_taps[name]
         return _resolve_module(layer.physical, name)
     if name in ("resid_post", "resid_pre"):
         return layer

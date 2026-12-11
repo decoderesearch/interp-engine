@@ -230,6 +230,14 @@ UNMAPPED_TLENS: frozenset[str] = frozenset(
         "lm_head",  # TL returns logits rather than hooking the unembed
         "router_logits",  # TL hooks the softmax over all experts, not the logits
         "expert_weights",  # TL's `hook_expert_weights` is pre-top-k, so it is a different tensor
+        # A looped trunk's split attention inputs and loop messages: TL models no looped family.
+        "q_in",
+        "k_in",
+        "v_in",
+        "q_message",
+        "k_message",
+        "v_message",
+        "mlp_message",
     }
 )
 

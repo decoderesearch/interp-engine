@@ -25,7 +25,7 @@ def served_capture_points(model: InterpModel) -> list[str]:
     """
     served = set()
     for name in {point.name for point in POINTS}:
-        spec = point_spec(name, model.residual_basis.n_streams)
+        spec = point_spec(name, model.residual_basis.n_streams, looped=getattr(model, "loop", None) is not None)
         if spec is None:
             continue
         address = Address(name, 0) if spec.scope is Scope.LAYER else Address(name)

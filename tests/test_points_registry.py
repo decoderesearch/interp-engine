@@ -118,7 +118,7 @@ def test_the_tlens_mapper_covers_every_point_or_declares_it_unmapped():
     This is also where the dependency direction is visible -- `mappers` imports the point set, so the
     engine's table carries no foreign names (AGENTS.md).
     """
-    every_point = points.known_names() | points.hyper_connection_names()
+    every_point = points.known_names() | points.hyper_connection_names() | points.loop_names()
     mapped = set(mappers._POINT_TO_TLENS) | set(mappers._POINT_TO_TLENS_GLOBAL)
     declared = mapped | set(mappers.UNMAPPED_TLENS)
     assert every_point == declared, (
@@ -205,7 +205,7 @@ def test_every_eager_only_point_explains_which_kind_of_limit_it_is():
     likely to get this wrong: no one runs a ~300B model to find out, so a note claiming "unreachable"
     can sit there being false for as long as nobody rereads vLLM's source. One did.
     """
-    for point in (*points.POINTS, *points.HYPER_CONNECTION_POINTS):
+    for point in (*points.POINTS, *points.HYPER_CONNECTION_POINTS, *points.LOOP_POINTS):
         if point.vllm is not points.VllmSupport.NONE:
             continue
         assert point.note.startswith(("unimplemented", "unreachable", "see ")), (
@@ -272,7 +272,7 @@ def test_the_mapping_doc_marks_exactly_the_eager_only_points():
     # Resolved over the conditional rows too, as the SUPPORTED_POINTS.md test is: the page tables the
     # seven hyper-connection points separately from the main table, and `point_spec` at one stream
     # cannot see them -- so without this they would read as names that are not points at all.
-    every = {p.name: p for p in (*points.POINTS, *points.HYPER_CONNECTION_POINTS)}
+    every = {p.name: p for p in (*points.POINTS, *points.HYPER_CONNECTION_POINTS, *points.LOOP_POINTS)}
 
     starred = set(re.findall(r'`cache\["(\w+)"[^|]*?\]`\s+`\*`', text))
     for name in rows:
@@ -307,7 +307,7 @@ def test_the_support_table_doc_says_what_the_point_table_declares():
 
     # Looked up over the conditional rows too: the table's last seven are the hyper-connection ones,
     # and those are not in the global set `point_spec` searches at one stream.
-    every = {p.name: p for p in (*points.POINTS, *points.HYPER_CONNECTION_POINTS)}
+    every = {p.name: p for p in (*points.POINTS, *points.HYPER_CONNECTION_POINTS, *points.LOOP_POINTS)}
 
     documented: set[str] = set()
     for names, eager, vllm in rows:
@@ -340,7 +340,7 @@ def test_the_samples_page_names_every_point_and_no_others():
     assert len(rows) > 20, f"the table parse found only {len(rows)} rows; did the page's format change?"
 
     listed = {name for row in rows for name in re.findall(r"`(\w+)`", row)}
-    every = {p.name for p in (*points.POINTS, *points.HYPER_CONNECTION_POINTS)}
+    every = {p.name for p in (*points.POINTS, *points.HYPER_CONNECTION_POINTS, *points.LOOP_POINTS)}
     assert listed == every, (
         f"missing from addresses.md: {sorted(every - listed)}; no longer a point: {sorted(listed - every)}"
     )
@@ -349,11 +349,11 @@ def test_the_samples_page_names_every_point_and_no_others():
 @pytest.mark.parametrize(("doc", "pattern", "which"), _PROSE_COUNTS)
 def test_a_point_count_stated_in_prose_matches_the_registry(doc: str, pattern: str, which: str):
     """A sentence saying "34 standardized points" is a claim the table beside it does not keep honest."""
-    every = (*points.POINTS, *points.HYPER_CONNECTION_POINTS)
+    every = (*points.POINTS, *points.HYPER_CONNECTION_POINTS, *points.LOOP_POINTS)
     expected = {
         "declared": len(every),
         "global": len(points.POINTS),
-        "conditional": len(points.HYPER_CONNECTION_POINTS),
+        "conditional": len(points.HYPER_CONNECTION_POINTS) + len(points.LOOP_POINTS),
         "served": sum(p.vllm is not points.VllmSupport.NONE for p in every),
         "recomputed": sum(p.vllm is points.VllmSupport.RECOMPUTE for p in every),
     }[which]

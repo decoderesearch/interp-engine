@@ -15,6 +15,7 @@ Never imports from ``neuronpedia_inference``.
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Callable
 from types import TracebackType
 
@@ -156,6 +157,33 @@ def _replace_hidden_in_call(args: tuple, kwargs: dict, new: torch.Tensor) -> tup
     return (*args[:index], new, *args[index + 1 :]), kwargs
 
 
+def input_argument_names(point: str) -> tuple[str, ...] | None:
+    """The named arguments an ``"input:<name>|<fallback>"`` side reads, first present wins; else None.
+
+    For a module whose hidden state is not the argument a point wants: Inkling 2's attention takes its
+    query, key and value inputs as three arguments, and its loop message gate takes the message second.
+    """
+    side, _, rest = point.partition(":")
+    if side != "input" or not rest or rest.isdigit():
+        return None
+    return tuple(rest.split("|"))
+
+
+def argument_from_call(module: nn.Module, names: tuple[str, ...], args: tuple, kwargs: dict) -> torch.Tensor | None:
+    """The first of ``names`` this call passed as a tensor, by keyword or by its position in ``forward``."""
+    try:
+        params = [n for n in inspect.signature(module.forward).parameters if n != "self"]
+    except (TypeError, ValueError):
+        params = []
+    for name in names:
+        found = kwargs.get(name)
+        if found is None and name in params and params.index(name) < len(args):
+            found = args[params.index(name)]
+        if isinstance(found, torch.Tensor):
+            return found
+    return None
+
+
 ReadFn = Callable[[torch.Tensor], None]
 WriteFn = Callable[[torch.Tensor], torch.Tensor]
 
@@ -168,6 +196,16 @@ class HookManager:
 
     # --- reads ---------------------------------------------------------------
     def read(self, module: nn.Module, fn: ReadFn, *, point: str = "output") -> None:
+        names = input_argument_names(point)
+        if names is not None:
+
+            def _named(_m: nn.Module, args: tuple, kwargs: dict) -> None:
+                found = argument_from_call(_m, names, args, kwargs)
+                if found is not None:
+                    fn(found)
+
+            self._handles.append(module.register_forward_pre_hook(_named, with_kwargs=True))
+            return
         side, index = parse_point(point)
         if side == "output":
 

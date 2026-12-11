@@ -39,7 +39,15 @@ from interp_engine.directions import check_directions, project_by_capture, to_wi
 from interp_engine.dispatch import refuse
 from interp_engine.loop import LoopPlan, loop_plan, visit_index
 from interp_engine.notebook_stdout import ensure_stdout_descriptor
-from interp_engine.points import Scope, d_model_wide, hyper_connection_names, point_spec, refusal_reasons
+from interp_engine.points import (
+    LOOP_MESSAGE_POINTS,
+    Scope,
+    d_model_wide,
+    hyper_connection_names,
+    loop_names,
+    point_spec,
+    refusal_reasons,
+)
 from interp_engine.points import steer_refusal_reason as points_steer_refusal
 from interp_engine.protocol import (
     REFUSAL_ERRORS,
@@ -909,15 +917,27 @@ def _read_loop_plan(hf_model_id: str, trust_remote_code: bool, n_blocks: int) ->
     return loop_plan(cfg, n_blocks=n_blocks)
 
 
+#: The points a steer cannot reach on a looped trunk under vLLM. Its NVIDIA tree updates the block state
+#: and forms the next visit's attention inputs in one fused kernel, so an edit to the residual between
+#: visits would reach the next MLP and miss the next attention. The sublayer points are steered per visit.
+_LOOPED_UNSTEERABLE = frozenset({"resid_pre", "resid_post", "resid_mid"})
+
+
 def _refuse_looped_steer(specs: Sequence[dict], loop: LoopPlan | None) -> None:
-    """Steering a looped model is not supported yet: a core layer's hooks see every pass."""
-    if loop is None or not specs:
+    """Refuse a residual steer on a looped model; every other point is steered on the visit it names."""
+    if loop is None:
         return
-    raise ValueError(
-        "steering a looped model is not supported yet on the vLLM backends: its core layers run once per "
-        f"pass (layers {loop.core_start}-{loop.core_end - 1}, {loop.passes} passes), and a write would land on "
-        "every pass rather than the visit its layer index names. Capture is supported."
-    )
+    for spec in specs:
+        point = str(spec.get("point") or "resid_post")
+        if point in _LOOPED_UNSTEERABLE:
+            layer = spec.get("layer")
+            where = loop.describe(int(layer)) if layer is not None else "this model"
+            raise ValueError(
+                f"cannot steer {point} at {where} on the vLLM backends: this looped model updates its residual "
+                "and forms the next attention input in one fused kernel, so a residual edit would reach the "
+                "MLP and miss attention. Steer attn_out, mlp_out or another sublayer point on that visit, or "
+                "use the eager backend, which steers the residual of any visit."
+            )
 
 
 def _validate_steer_points(specs: Sequence[dict], basis: ResidualBasis | None = None) -> None:
@@ -1535,7 +1555,7 @@ class VLLMModel:
         """Every hookable point at every layer it applies to, in wire form, for the probe."""
         out: list[str] = []
         for name in sorted(self.served_points):
-            spec = point_spec(name, self.residual_basis.n_streams)
+            spec = point_spec(name, self.residual_basis.n_streams, looped=getattr(self, "loop", None) is not None)
             if spec is not None and spec.scope is not Scope.LAYER:
                 out.append(name)
             else:
@@ -1718,6 +1738,10 @@ class VLLMModel:
         if bad_layer := layer_out_of_range(address, self.n_layers):
             return bad_layer
         if address.name in ("attn_probs", "attn_scores"):
+            if getattr(self, "loop", None) is not None:
+                from interp_engine.vllm_capture.attn import LOOPED_ATTN_REASON
+
+                return LOOPED_ATTN_REASON
             try:
                 # The pair is per-layer, so a caller who named no layer is asking whether the
                 # engine recomputes attention at all. Layer 0 answers that.
@@ -1793,13 +1817,34 @@ class VLLMModel:
         for p in pts if getattr(self, "num_hidden_layers", None) is not None else ():
             if bad_layer := layer_out_of_range(to_address(p), self.n_layers):
                 raise ValueError(f"{what}: {bad_layer}")
-        if getattr(self, "loop", None) is not None:
+        if getattr(self, "loop", None) is None:
+            looped_only = sorted({str(to_address(p)) for p in pts if to_address(p).name in loop_names()})
+            if looped_only:
+                raise ValueError(
+                    f"{what}: {', '.join(looped_only)} exist only on a looped trunk (Inkling 2), and this model "
+                    "has no visit loop."
+                )
+        else:
             mids = sorted({str(to_address(p)) for p in pts if to_address(p).name == "resid_mid"})
             if mids:
                 raise ValueError(
                     f"{what}: {', '.join(mids)} cannot be served on this looped model: its MLP reads a mix of "
                     "earlier block states rather than one residual after attention. resid_pre, resid_post "
                     "and the sublayer points are served."
+                )
+            loop = self.loop
+            unsent = sorted(
+                {
+                    str(a)
+                    for a in map(to_address, pts)
+                    if a.name in LOOP_MESSAGE_POINTS and a.layer is not None and loop.locate(a.layer)[1] == 0
+                }
+            )
+            if unsent:
+                # Refused here: raised in the worker, it would take the engine core down.
+                raise ValueError(
+                    f"{what}: no loop message at {', '.join(unsent)}. A message exists only on loop passes after "
+                    f"the first (visits {loop.visit(loop.core_start, 1)}-{loop.n_visits - (loop.n_blocks - loop.core_end) - 1})."
                 )
         if self.hooks_available:
             return

@@ -25,6 +25,7 @@ from interp_engine.arch import special_token_positions
 from interp_engine.dispatch import CapabilityUnsupported, TokensLike, as_batched_tokens, as_token_ids
 from interp_engine.hooks import HookManager, flat_per_head
 from interp_engine.model import EagerModel
+from interp_engine.points import steer_refusal_reason
 from interp_engine.protocol import EmbedsSample, InterpModel
 from interp_engine.sampling import SamplingSettings, apply_presence_penalty
 from interp_engine.steer_specs import (
@@ -478,23 +479,21 @@ def steer(
     # Grouped on the stream too, not just the module and side: two streams of one hyper-connection
     # trunk resolve to the same module, and one shared hook would apply both groups' vectors to
     # whichever stream ran last.
-    grouped: dict[tuple[int, str, int | None], list[SteerSpec]] = {}
-    modules: dict[tuple[int, str, int | None], torch.nn.Module] = {}
+    # On a looped trunk the pass is a coordinate too: a core layer's module runs once per pass, and the
+    # visit index says which of those calls a steer is for (see `interp_engine.loop`).
+    grouped: dict[tuple[int, str, int | None, int | None], list[SteerSpec]] = {}
+    modules: dict[tuple[int, str, int | None, int | None], torch.nn.Module] = {}
     loop = getattr(getattr(model, "arch", None), "loop", None)
     for eager_spec in eager_specs:
+        occurrence = None
         if loop is not None and eager_spec.layer is not None:
-            # A core layer's module runs once per pass, so a hook there would steer every pass rather
-            # than the one visit the layer index names.
             slot = model.arch.slot_for(eager_spec.layer)  # pyright: ignore[reportAttributeAccessIssue]
-            if loop.in_core(slot.block):
-                raise ValueError(
-                    f"cannot steer {eager_spec.point} at {loop.describe(eager_spec.layer)}: steering a "
-                    "single pass of a looped layer is not supported yet. Layers outside the loop core "
-                    "can be steered."
-                )
+            occurrence = slot.occurrence if loop.in_core(slot.block) else None
+        if (refusal := steer_refusal_reason(eager_spec.point)) is not None:
+            raise ValueError(f"cannot steer {eager_spec.point!r}: {refusal}")
         module, point = _resolve_write(model, eager_spec)
         assert point in ("input", "output"), f"Steering expects an input/output hook point, got {point!r}"
-        key = (id(module), point, eager_spec.stream)
+        key = (id(module), point, eager_spec.stream, occurrence)
         grouped.setdefault(key, []).append(eager_spec)
         modules[key] = module
 
@@ -502,7 +501,7 @@ def steer(
     with HookManager() as hm:
         for key, group in grouped.items():
 
-            def make_fn(group: list[SteerSpec], stream: int | None = key[2]):
+            def make_fn(group: list[SteerSpec], stream: int | None = key[2], occurrence: int | None = key[3]):
                 # A vector for `value` was measured on a capture of `value`, so the hook has to steer
                 # in the shape the capture reported: flat, even where the module underneath produced a
                 # head axis (`hooks.flat_per_head`). Restored before the module gets its output back --
@@ -517,9 +516,16 @@ def steer(
                 # for one prefill followed by single-token decodes, which is what a bare
                 # `hf_model(...)` loop inside the block does.
                 consumed = 0
+                # This module's calls so far, on a looped trunk. Every forward runs every pass in
+                # order, so the call number modulo the pass count is the pass running now.
+                calls = 0
 
                 def _fn(full: torch.Tensor) -> torch.Tensor:
-                    nonlocal consumed
+                    nonlocal consumed, calls
+                    if occurrence is not None:
+                        call, calls = calls, calls + 1
+                        if call % loop.passes != occurrence:
+                            return full
                     # Everything below operates on one stream's `d_model` slice when the group named
                     # one, so the masking and the two methods stay written against the shape they
                     # were written for, and the untouched streams are put back verbatim at the end.

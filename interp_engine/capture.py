@@ -37,7 +37,7 @@ from interp_engine.dispatch import (
 from interp_engine.facts import text_config
 from interp_engine.hooks import HookManager, flat_per_head
 from interp_engine.model import EagerModel
-from interp_engine.points import token_flattened
+from interp_engine.points import LOOP_MESSAGE_POINTS, token_flattened
 from interp_engine.protocol import InterpModel
 from interp_engine.steer import SteerMask, active_steering
 from interp_engine.sync import sync_model
@@ -443,7 +443,10 @@ def _capture_eager(
         if loop is None or address.layer is None:
             return None
         slot = model.arch.slot_for(address.layer)
-        return slot.occurrence if loop.in_core(slot.block) else None
+        if not loop.in_core(slot.block):
+            return None
+        # A message gate runs only on the passes after the first, so its first call is pass 1's.
+        return slot.occurrence - 1 if address.name in LOOP_MESSAGE_POINTS else slot.occurrence
 
     def make_reader(keys: list[Address], occurrence: int | None = None):
         # Every key in one group shares a target *and* its coordinates (see `targets` below), so the
@@ -582,7 +585,9 @@ def _capture_eager(
             # here made the reference three times too wide on gpt2, GPT-NeoX and Falcon -- and the
             # engine every other one is scored against was the one disagreeing.
             raw = split_fused_qkv(model, raw)["v"]
-        flat, _ = flat_per_head(raw, heads=model.arch.kv_heads_for_layer(layer))
+        heads = model.arch.kv_heads_for_layer(layer)
+        # Some families norm the value after the head transpose (Inkling 2), so it arrives head-major.
+        flat, _ = flat_per_head(_to_token_major(raw, seq, heads), heads=heads)
         cache.tensors[key] = flat
 
     if wants_attn:

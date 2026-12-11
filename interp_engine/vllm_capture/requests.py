@@ -63,7 +63,7 @@ from interp_engine.vllm_capture._tree import (
 from interp_engine.vllm_capture.attn import _attn_op_module, _attn_sinks
 from interp_engine.vllm_capture.capture import worker_addresses
 from interp_engine.vllm_capture.graphs import graph_debug, refuse_writes_reason
-from interp_engine.vllm_capture.loop import gate, layer_at
+from interp_engine.vllm_capture.loop import LOOP_TAP_NAMES, gate, layer_at, visit_of
 from interp_engine.vllm_capture.mhc import mhc_taps, require_available, require_steerable
 from interp_engine.vllm_capture.steering import _make_steer_modifiers
 
@@ -430,6 +430,8 @@ _DEMUX_OUT_HOOKS = {
     "q_norm_out": _mk_out_point_hook,
     "k_norm_out": _mk_out_point_hook,
     "router_logits": _mk_out_point_hook,
+    # A looped trunk's taps (`vllm_capture.loop`): identity modules, so the output is the tensor.
+    **dict.fromkeys(LOOP_TAP_NAMES, _mk_out_point_hook),
     # Trunk-level, so `_install_hook` reaches them by walking the model rather than indexing a
     # layer. The hook itself is the ordinary output one: `final_norm` returns vLLM's fused
     # `(normed, residual)` pair, which `_mk_out_point_hook` already unwraps, and `embeddings`
@@ -662,6 +664,16 @@ def _write_site(worker: object, spec: dict) -> Address:
     if reason is not None:
         raise ValueError(reason)
     _refuse_mhc_steer(point)
+    if (
+        point in ("resid_pre", "resid_post", "resid_mid")
+        and visit_of(layer_at(_worker_model(worker), layer)) is not None
+    ):
+        # A looped visit's residual taps are read-only (see `vllm_capture.loop`). Refused here too, since a
+        # worker that installed the write would see it discarded rather than fail.
+        raise ValueError(
+            f"cannot steer {point} on layer {layer}: a looped model's residual cannot be steered on the vLLM "
+            "backends; its sublayer points can"
+        )
     if point == "resid_mid":
         _refuse_unreachable_resid_mid_steer(worker, layer)
     # A point recomputed off the qkv projection is a copy the model never reads (see

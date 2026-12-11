@@ -1068,10 +1068,12 @@ def worker_install_static(worker: object) -> None:
     for address, kind in (*((a, "read") for a in reads), *((a, "write") for a in writes)):
         index = _layer_index(address)
         layer = layer_at(model, index, layers)
-        if kind == "write" and visit_of(layer) is not None:
+        if kind == "write" and visit_of(layer) is not None and address.name in ("resid_pre", "resid_post", "resid_mid"):
+            # The residual taps of a looped visit are read-only: the model forms the next attention
+            # input from the block state inside a fused kernel, so a write there would miss it.
             raise ValueError(
-                f"cannot static-write {format_address(address)}: steering one pass of a looped model is not "
-                "supported yet"
+                f"cannot static-write {format_address(address)}: a looped model's residual cannot be steered "
+                "on the vLLM backends; its sublayer points can"
             )
         if address.name == ATTN_STATIC_POINT:
             if kind == "write":

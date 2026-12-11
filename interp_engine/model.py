@@ -48,7 +48,7 @@ from interp_engine.describe import describe_model
 from interp_engine.directions import project_by_capture
 from interp_engine.facts import factored_projection, text_config
 from interp_engine.loop import visit_index
-from interp_engine.points import PointSpec, Scope, known_names, point_spec, points_for
+from interp_engine.points import LOOP_MESSAGE_POINTS, PointSpec, Scope, known_names, loop_names, point_spec, points_for
 from interp_engine.protocol import (
     REFUSAL_ERRORS,
     Completion,
@@ -1085,7 +1085,37 @@ class EagerModel:
         directly -- that one cannot know how many residual streams it is looking at, and so cannot
         mention the seven hyper-connection rows a multi-stream trunk has.
         """
-        return points_for(self.residual_basis.n_streams)
+        return points_for(self.residual_basis.n_streams, looped=self.arch.loop is not None)
+
+    def _resolve_loop_point(self, name: str, layer: int) -> tuple[nn.Module, str]:
+        """The rows only a looped trunk carries: its split attention inputs and its loop messages.
+
+        Read off named arguments (``hooks.input_argument_names``): the attention takes its query, key and
+        value inputs as ``hidden_states``/``key_hidden_states``/``value_hidden_states`` (a single-input
+        layer passes only the first, which is then all three), and each message gate takes the message
+        as ``message``. Which call of the module a visit reads is the capture's business, as for every
+        other point on a looped trunk.
+        """
+        loop = self.arch.loop
+        if loop is None:
+            raise ValueError(
+                f"{name!r} exists only on a looped trunk (Inkling 2), and {self.arch.architecture} has no loop."
+            )
+        block = self.arch.block(layer)
+        if name in LOOP_MESSAGE_POINTS:
+            slot = self.arch.slot_for(layer)
+            gate = getattr(block, f"{name.removesuffix('_message')}_message_gate", None)
+            if not loop.in_core(slot.block) or slot.occurrence == 0 or gate is None:
+                raise ValueError(
+                    f"no {name} at {loop.describe(layer)}: a loop message exists only on loop passes after the "
+                    "first, where the previous pass sends one."
+                )
+            return gate, "input:message"
+        attn = getattr(block, "self_attn", None)
+        if attn is None:
+            raise ValueError(f"{name!r} at layer {layer}: this block has no self_attn to read the input of.")
+        role = {"q_in": "hidden_states", "k_in": "key_hidden_states|hidden_states"}
+        return attn, "input:" + role.get(name, "value_hidden_states|hidden_states")
 
     def _resolve_hyper_connection(self, name: str, layer: int) -> tuple[nn.Module, str]:
         """The mHC points, off the hyper-connection modules a block carries two of.
@@ -1192,7 +1222,7 @@ class EagerModel:
             return self.arch.lm_head, "output"
 
         if layer is None:
-            spec = point_spec(name, self.residual_basis.n_streams)
+            spec = point_spec(name, self.residual_basis.n_streams, looped=self.arch.loop is not None)
             if spec is not None and spec.scope is Scope.LAYER:
                 raise ValueError(
                     f"Canonical point {name!r} is per-layer, so it needs a layer index. Without one "
@@ -1431,8 +1461,10 @@ class EagerModel:
             )
         if name in _STREAM_POINTS:
             return self._resolve_hyper_connection(name, layer)
+        if name in loop_names():
+            return self._resolve_loop_point(name, layer)
 
-        spec = point_spec(name, self.residual_basis.n_streams)
+        spec = point_spec(name, self.residual_basis.n_streams, looped=self.arch.loop is not None)
         if spec is not None and not spec.module_resolved:
             # Declared, but no module boundary carries it -- the capture path special-cases these.
             raise ValueError(

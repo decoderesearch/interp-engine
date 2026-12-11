@@ -91,13 +91,21 @@ def attn_absent_reason(model: torch.nn.Module, layer: torch.nn.Module, index: in
     return "Could not locate the attention op (self_attn.attn) on the layer"
 
 
+#: Why ``attn_scores``/``attn_probs`` are refused on a looped trunk (Inkling 2).
+LOOPED_ATTN_REASON = "this looped model runs its core layers several times per forward, and the off-kernel attention recompute records q/k per physical layer, not per visit, so it cannot say which pass a pattern came from"
+
+
 def worker_resolvable_attn(worker: object, layers: list[int]) -> dict[str, str]:
     """``{str(layer): "" | why not}`` for ``attn_scores`` at each of ``layers``.
 
     The attention counterpart of ``worker_resolvable_points``; string keys because the reply
     crosses the RPC boundary the same way.
     """
+    from interp_engine.vllm_capture.loop import loop_model
+
     model = _worker_model(worker)
+    if loop_model(model) is not None:
+        return {str(int(i)): LOOPED_ATTN_REASON for i in layers}
     layer_list = _get_layers(model)
     return {str(int(i)): attn_absent_reason(model, layer_list[int(i)], int(i)) for i in layers}
 

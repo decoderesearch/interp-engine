@@ -138,15 +138,128 @@ def test_eager_reads_each_visit_off_the_call_it_names():
     assert not torch.equal(cache["resid_post.2"], cache["resid_post.4"]), "two passes of layer 2 must differ"
 
 
-def test_eager_refuses_to_steer_a_single_pass():
+def _logits_with_manual_hook(hf, module, call_to_steer, delta, tokens):
+    calls = [0]
+
+    def _hook(_m, _a, out):
+        call, calls[0] = calls[0], calls[0] + 1
+        if call != call_to_steer:
+            return None
+        if isinstance(out, tuple):
+            return (out[0] + delta, *out[1:])
+        return out + delta
+
+    handle = module.register_forward_hook(_hook)
+    try:
+        with torch.no_grad():
+            return hf(tokens, use_cache=False).logits
+    finally:
+        handle.remove()
+
+
+@pytest.mark.parametrize("pass_", [0, 1, 2])
+def test_eager_steers_exactly_the_pass_its_visit_names(pass_):
+    from interp_engine.steer import SteerSpec, steer
+
+    hf, model = _tiny_inkling()
+    tokens = torch.tensor([[3, 4, 5, 6, 7]])
+    torch.manual_seed(1)
+    vec = torch.randn(64)
+    with torch.no_grad():
+        plain = hf(tokens, use_cache=False).logits
+    for point, module in (("resid_post", hf.model.layers[2]), ("attn_out", hf.model.layers[2].self_attn)):
+        want = _logits_with_manual_hook(hf, module, pass_, vec * 4.0, tokens)
+        with (
+            torch.no_grad(),
+            steer(model, [SteerSpec(vector=vec, layer=model.visit(2, pass_), point=point, coeff=4.0)]),
+        ):
+            got = hf(tokens, use_cache=False).logits
+        assert not torch.allclose(got, plain), f"{point} at pass {pass_} steered nothing"
+        torch.testing.assert_close(got, want)
+
+
+def test_eager_steers_outside_the_core_as_before():
+    from interp_engine.steer import SteerSpec, steer
+
+    hf, model = _tiny_inkling()
+    tokens = torch.tensor([[3, 4, 5, 6, 7]])
+    vec = torch.ones(64)
+    want = _logits_with_manual_hook(hf, hf.model.layers[5], 0, vec, tokens)
+    with torch.no_grad(), steer(model, [SteerSpec(vector=vec, layer=model.visit(5))]):
+        got = hf(tokens, use_cache=False).logits
+    torch.testing.assert_close(got, want)
+
+
+def test_eager_reads_the_split_attention_inputs_and_loop_messages_per_visit():
+    from interp_engine import capture
+
+    hf, model = _tiny_inkling()
+    tokens = torch.tensor([[3, 4, 5, 6, 7]])
+    names = [p.name for p in model.points()]
+    assert {"q_in", "k_in", "v_in", "q_message", "mlp_message"} <= set(names)
+
+    calls: dict[int, list[dict]] = {i: [] for i in range(6)}
+    messages: dict[int, list[torch.Tensor]] = {i: [] for i in range(6)}
+
+    def attn_pre(i):
+        def _pre(_m, args, kwargs):
+            q = kwargs.get("hidden_states", args[0] if args else None)
+            calls[i].append(
+                {
+                    "q": q.clone(),
+                    "k": kwargs.get("key_hidden_states", q).clone(),
+                    "v": kwargs.get("value_hidden_states", q).clone(),
+                }
+            )
+
+        return _pre
+
+    def gate_pre(i):
+        def _pre(_m, args, kwargs):
+            messages[i].append(kwargs.get("message", args[1] if len(args) > 1 else None).clone())
+
+        return _pre
+
+    handles = []
+    for i, layer in enumerate(hf.model.layers):
+        handles.append(layer.self_attn.register_forward_pre_hook(attn_pre(i), with_kwargs=True))
+        if hasattr(layer, "q_message_gate"):
+            handles.append(layer.q_message_gate.register_forward_pre_hook(gate_pre(i), with_kwargs=True))
+    with torch.no_grad():
+        hf(tokens, use_cache=False)
+    for handle in handles:
+        handle.remove()
+    assert len(calls[2]) == 3 and len(messages[2]) == 2, "core layer 2: 3 passes, messages on the last 2"
+
+    points = [f"{role}_in.{v}" for role in "qkv" for v in range(10)]
+    points += [f"q_message.{model.visit(i, p)}" for i in (2, 3) for p in (1, 2)]
+    cache = capture(model, tokens, points)
+    for v in range(10):
+        i, p = model.loop.locate(v)
+        for role in "qkv":
+            torch.testing.assert_close(cache[f"{role}_in.{v}"], calls[i][p if model.loop.in_core(i) else 0][role])
+    for i in (2, 3):
+        for p in (1, 2):
+            torch.testing.assert_close(cache[f"q_message.{model.visit(i, p)}"], messages[i][p - 1])
+    assert not torch.equal(cache["q_in.2"], cache["q_in.4"]), "two passes of layer 2 read different inputs"
+
+
+def test_eager_refuses_a_loop_message_where_no_pass_sent_one():
+    _, model = _tiny_inkling()
+    assert "loop passes after the first" in (model.refuses("q_message", model.visit(2, 0)) or "")
+    assert "loop passes after the first" in (model.refuses("mlp_message", model.visit(5)) or "")
+    assert model.refuses("mlp_message", model.visit(3, 2)) is None
+
+
+def test_eager_refuses_to_steer_a_capture_only_loop_point():
     from interp_engine.steer import SteerSpec, steer
 
     _, model = _tiny_inkling()
-    spec = SteerSpec(vector=torch.zeros(64), layer=model.visit(2, 1))
-    with pytest.raises(ValueError, match="single pass of a looped layer"), steer(model, [spec]):
+    with (
+        pytest.raises(ValueError, match="capture-only"),
+        steer(model, [SteerSpec(vector=torch.zeros(64), layer=4, point="q_in")]),
+    ):
         pass
-    with steer(model, [SteerSpec(vector=torch.zeros(64), layer=model.visit(5))]):
-        pass  # outside the core a layer runs once, so it steers as before
 
 
 def test_eager_refuses_resid_mid_where_the_mlp_reads_a_block_mix():
@@ -176,25 +289,35 @@ def test_the_vllm_frontend_refuses_a_visit_past_the_end_before_any_rpc():
 # --------------------------------------------------------------------------------- vLLM worker
 
 
-class _Attention(nn.Module):
-    def __init__(self, layer: int) -> None:
-        super().__init__()
-        self.layer = layer
-
-    def forward(self, positions, inputs, tau, pass_idx=0):  # noqa: ANN001
-        return inputs[0] * (pass_idx + 2) + self.layer
-
-
 class _Mlp(nn.Module):
     def forward(self, x, pass_idx=0):  # noqa: ANN001
         return x + 100 * (pass_idx + 1)
 
 
+class _Attn(nn.Module):
+    def __init__(self, layer: int) -> None:
+        super().__init__()
+        self.layer = layer
+
+    def forward(self, positions, x, pass_idx=0):  # noqa: ANN001
+        return x * (pass_idx + 2) + self.layer
+
+
 class _Layer(nn.Module):
     def __init__(self, layer: int) -> None:
         super().__init__()
-        self.attention = _Attention(layer)
+        self.attn = _Attn(layer)
         self.mlp = _Mlp()
+
+    # As on vLLM's Inkling layers: `attention` is a method taking every input, and `attn` the module
+    # it calls with the query's. The method is not a module, so the inputs cannot be hooked off it.
+    def attention(self, positions, inputs, tau, pass_idx=0):  # noqa: ANN001
+        return self.attn(positions, inputs[0], pass_idx=pass_idx)
+
+
+def attn_res(inputs: torch.Tensor, pass_idx: int) -> torch.Tensor:
+    """The message mix in miniature: four messages (query, key, value, MLP), stacked on a leading axis."""
+    return torch.stack([inputs * 0 + 10 * j + pass_idx for j in range(4)])
 
 
 class _LoopModel(nn.Module):
@@ -205,10 +328,15 @@ class _LoopModel(nn.Module):
         self.layers = nn.ModuleList(_Layer(i) for i in range(6))
         self.loop_core = range(2, 4)
         self.config = SimpleNamespace(num_loop_passes=3)
+        self.anchor = nn.Parameter(torch.zeros(1))  # the worker reads device and dtype off a parameter
 
     def _run_layer(self, i, pass_idx, stack, num_blocks, inputs):  # noqa: ANN001
         layer = self.layers[i]
-        attn = layer.attention(None, [inputs], None, pass_idx=pass_idx)
+        if pass_idx > 0:
+            attn_res(inputs, pass_idx)  # the message mix, as vLLM forms it: a local the visit never returns
+        # Layer 3 takes three attention inputs (one per projection), the rest one, as Inkling's layers do.
+        feeds = [inputs, inputs + 1, inputs + 2] if i == 3 else [inputs]
+        attn = layer.attention(None, feeds, None, pass_idx=pass_idx)
         out = layer.mlp(attn, pass_idx=pass_idx)
         stack[num_blocks + 1].copy_(out)
         return num_blocks + 1, out
@@ -273,3 +401,92 @@ def test_the_vllm_worker_refuses_resid_mid_on_a_visit():
     top = _Top()
     with pytest.raises(ValueError, match="mix of earlier block"):
         resolve_capture_module(top, layer_at(top, 4), "resid_mid")
+
+
+def test_the_vllm_worker_steers_only_the_visit_its_spec_names():
+    from interp_engine.address import Address
+    from interp_engine.vllm_capture._demux import _Demux
+    from interp_engine.vllm_capture.requests import _install_hook
+
+    top = _Top()
+    worker = SimpleNamespace(model_runner=SimpleNamespace(model=top))
+    demux = _Demux(None)
+    demux.registered.add("r0")
+    demux.cap_points["r0"] = {Address("mlp_out", 9)}
+    demux.captures["r0"] = {}
+    demux.current_meta = (["r0"], [3])
+    bump = 1000.0
+    demux.steer_mods["r0"] = {Address("attn_out", 4): (lambda seg: torch.full_like(seg, bump), (), 0, True)}
+    handles = [_install_hook(worker, demux, site) for site in (Address("attn_out", 4), Address("mlp_out", 9))]
+
+    x = torch.arange(6.0).reshape(3, 2)
+    h = x.clone()
+    visits = [(0, 0), (1, 0), *((i, p) for p in range(3) for i in (2, 3)), (4, 0), (5, 0)]
+    for v, (i, p) in enumerate(visits):
+        attn = h * (p + 2) + i + (bump if v == 4 else 0.0)
+        h = attn + 100 * (p + 1)
+    with torch.no_grad():
+        out = top.model(x)
+    for handle in handles:
+        handle.remove()
+    torch.testing.assert_close(out, h)  # only visit 4 moved; visits 2 and 6 run the same module unsteered
+
+
+def test_the_vllm_worker_refuses_a_residual_steer_on_a_visit():
+    from interp_engine.vllm_capture.requests import worker_register_steering
+
+    top = _Top()
+    worker = SimpleNamespace(model_runner=SimpleNamespace(model=top, prepare_inputs=lambda *a, **k: None))
+    spec = {"layer": 4, "point": "resid_post", "op": "additive", "vector": [1.0, 1.0], "coeff": 1.0}
+    with pytest.raises(ValueError, match="residual cannot be steered"):
+        worker_register_steering(worker, "r0", [spec], [], 3, True)
+
+
+def test_the_vllm_frontend_refuses_a_residual_steer_and_passes_a_sublayer_one():
+    from interp_engine.loop import LoopPlan
+    from interp_engine.vllm_backend import _refuse_looped_steer
+
+    plan = LoopPlan(n_blocks=24, core_start=6, core_end=18, passes=3)
+    with pytest.raises(ValueError, match="layer 10, loop pass 1"):
+        _refuse_looped_steer([{"layer": 22, "point": "resid_post"}], plan)
+    with pytest.raises(ValueError, match="cannot steer resid_post"):
+        _refuse_looped_steer([{"layer": 3}], plan)  # the default point is the residual
+    _refuse_looped_steer([{"layer": 22, "point": "attn_out"}, {"layer": 22, "point": "mlp_out"}], plan)
+
+
+def test_the_vllm_worker_taps_the_split_attention_inputs_and_loop_messages():
+    from interp_engine.vllm_capture.capture import worker_install_capture
+
+    top = _Top()
+    worker = SimpleNamespace(model_runner=SimpleNamespace(model=top))
+    # visit 5 = layer 3, pass 1 (three inputs); visit 4 = layer 2, pass 1 (one input); visit 7 = layer 3, pass 2
+    points = ["q_in.5", "k_in.5", "v_in.5", "k_in.4", "q_message.5", "mlp_message.7", "v_message.4"]
+    worker_install_capture(worker, points)
+    x = torch.arange(6.0).reshape(3, 2)
+    h, truth = x.clone(), {}
+    visits = [(0, 0), (1, 0), *((i, p) for p in range(3) for i in (2, 3)), (4, 0), (5, 0)]
+    for v, (i, p) in enumerate(visits):
+        feeds = [h, h + 1, h + 2] if i == 3 else [h, h, h]
+        for role, feed in zip("qkv", feeds, strict=True):
+            truth[f"{role}_in.{v}"] = feed.clone()
+        for j, role in enumerate(("q", "k", "v", "mlp")):
+            truth[f"{role}_message.{v}"] = h * 0 + 10 * j + p
+        h = h * (p + 2) + i + 100 * (p + 1)
+    with torch.no_grad():
+        top.model(x)
+    store, handles = worker._np_capture  # pyright: ignore[reportAttributeAccessIssue]
+    for handle in handles:
+        handle.remove()
+    assert sorted(store) == sorted(points)
+    for key in points:
+        torch.testing.assert_close(store[key], truth[key], msg=key)
+
+
+def test_the_vllm_worker_refuses_a_message_on_the_first_pass():
+    from interp_engine.vllm_capture._tree import resolve_capture_module
+    from interp_engine.vllm_capture.loop import layer_at
+
+    top = _Top()
+    with pytest.raises(ValueError, match="loop passes after the first"):
+        resolve_capture_module(top, layer_at(top, 3), "q_message")
+    resolve_capture_module(top, layer_at(top, 5), "q_message")
