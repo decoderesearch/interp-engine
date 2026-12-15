@@ -951,6 +951,7 @@ def _build_extract_engine_kwargs(
     tensor_parallel_size: int,
     extra_vllm_kwargs: dict[str, Any] | None,
     max_lora_rank: int | None = None,
+    max_loras: int = 1,
 ) -> tuple[dict[str, Any], list[int], int, int, int]:
     """Shared construction kwargs for sync LLM / async AsyncEngineArgs.
 
@@ -1023,9 +1024,13 @@ def _build_extract_engine_kwargs(
         # injection (activation vector spliced into the prompt embedding sequence).
         kwargs["enable_prompt_embeds"] = True
     if max_lora_rank is not None:
-        # One adapter at a time (a LoRA read's). A request without a LoRARequest runs the base
-        # weights, so capture and the lenses on this engine are unchanged.
-        kwargs.update(enable_lora=True, max_lora_rank=int(max_lora_rank), max_loras=1)
+        # ``max_loras`` is how many different adapters one batch may hold; requests for others wait
+        # their turn. 1 suits a LoRA read; a server picking among many adapters per request wants
+        # more. A request without a LoRARequest runs the base weights, so capture and the lenses on
+        # this engine are unchanged.
+        if int(max_loras) < 1:
+            raise ValueError(f"max_loras must be at least 1, got {max_loras}")
+        kwargs.update(enable_lora=True, max_lora_rank=int(max_lora_rank), max_loras=int(max_loras))
     if max_model_len is not None:
         kwargs["max_model_len"] = max_model_len
     # Some architectures serve attention through a KV layout that exists in one dtype only, and vLLM's
@@ -1082,6 +1087,7 @@ class VLLMModel:
         enable_extraction: bool = False,
         enable_prompt_embeds: bool = False,
         max_lora_rank: int | None = None,
+        max_loras: int = 1,
         tensor_parallel_size: int = 1,
         extra_vllm_kwargs: dict[str, Any] | None = None,
         static_points: Sequence[Address | str | tuple[str, int]] | str | None = None,
@@ -1131,6 +1137,7 @@ class VLLMModel:
             tensor_parallel_size=tensor_parallel_size,
             extra_vllm_kwargs=extra_vllm_kwargs,
             max_lora_rank=max_lora_rank,
+            max_loras=max_loras,
         )
         self._max_num_seqs_pinned = "max_num_seqs" in (extra_vllm_kwargs or {})
         facts = read_residual_facts(hf_model_id, trust_remote_code)
@@ -2112,6 +2119,7 @@ class VLLMModel:
         sampling_params: Any,
         *,
         steering: Any = None,
+        lora_request: Any = None,
     ):
         """Stream this request's ``RequestOutput``s, with a per-request steer if one was given.
 
@@ -2133,7 +2141,7 @@ class VLLMModel:
         prompt = self._prompt(token_ids, private_kv_for=rid if steered else None)
         registered = await self._register_write(rid, steering, token_ids, what="Steered generation")
         try:
-            async for out in self.engine.generate(prompt, sampling_params, rid):
+            async for out in self._engine_generate(prompt, sampling_params, rid, lora_request):
                 yield out
         finally:
             await asyncio.shield(self._unregister_write(rid, registered))
@@ -2146,17 +2154,28 @@ class VLLMModel:
             payloads = await self.engine.collective_rpc("drain_request", args=(rid,))
         _merge_captures(capture_out, _decode_rank0(payloads))
 
-    async def _run_one(self, prompt: dict, sampling_params: Any, request_id: str | None = None):
+    async def _run_one(
+        self, prompt: dict, sampling_params: Any, request_id: str | None = None, *, lora_request: Any = None
+    ):
         import uuid
 
         await self._ensure_engine()
         rid = request_id or f"np-{uuid.uuid4().hex}"
         final = None
-        async for out in self.engine.generate(prompt, sampling_params, rid):
+        async for out in self._engine_generate(prompt, sampling_params, rid, lora_request):
             final = out
         if final is None:
             raise RuntimeError("vLLM produced no output")
         return final
+
+    def _engine_generate(self, prompt: dict, sampling_params: Any, request_id: str, lora_request: Any = None):
+        """``engine.generate``, naming ``lora_request`` only when there is one.
+
+        A base-weights request is sent exactly as before adapters could ride on these paths.
+        """
+        if lora_request is None:
+            return self.engine.generate(prompt, sampling_params, request_id)
+        return self.engine.generate(prompt, sampling_params, request_id, lora_request=lora_request)
 
     @staticmethod
     def _new_request_id(prefix: str = "np") -> str:
@@ -2213,20 +2232,24 @@ class VLLMModel:
         presence_penalty: float | None = None,
         seed: int | None = None,
         logprobs: int | None = None,
+        lora_path: str | None = None,
     ):
         """Non-streaming generate; returns the vLLM ``CompletionOutput``.
 
         The result exposes ``.text``, ``.token_ids``, ``.logprobs`` (when
-        ``logprobs`` requested), and ``.finish_reason`` for the server adapter.
+        ``logprobs`` requested), and ``.finish_reason`` for the server adapter. ``lora_path`` runs
+        the request through that adapter, as in :meth:`generate_steps_from_embeds`.
         """
         from vllm import SamplingParams  # pyright: ignore[reportMissingImports]
 
         settings = self.sampling_settings(
             temperature=temperature, top_k=top_k, top_p=top_p, presence_penalty=presence_penalty
         )
+        lora = self._lora_request(lora_path) if lora_path is not None else None
         out = await self._run_one(
             self._prompt(prompt_token_ids),
             SamplingParams(max_tokens=max_tokens, seed=seed, logprobs=logprobs, **settings.vllm_kwargs()),
+            lora_request=lora,
         )
         return out.outputs[0]
 
@@ -2329,6 +2352,7 @@ class VLLMModel:
         steering_spec: Any = None,
         position_mask: Any = None,
         generated: bool = True,
+        lora_path: str | None = None,
     ):
         """Yield one :class:`~interp_engine.steer.GenStep` per generated token.
 
@@ -2348,6 +2372,9 @@ class VLLMModel:
         open ``steer()`` block is read when no spec is passed: the block cannot install anything
         on this backend, so the request has to carry it, ``position_mask`` and ``generated``
         included.
+
+        ``lora_path`` (vLLM only) runs this request through that PEFT adapter; the engine needs
+        ``max_lora_rank``. It is refused before anything is sent.
         """
         from interp_engine.steer import ActiveSteering, active_steering
         from interp_engine.steer_specs import steering_specs
@@ -2368,7 +2395,8 @@ class VLLMModel:
             n_logprobs=n_logprobs,
             seed=seed,
         )
-        outputs = self._generate_request_outputs(prompt_token_ids, sampling, steering=steering)
+        lora = self._lora_request(lora_path) if lora_path is not None else None
+        outputs = self._generate_request_outputs(prompt_token_ids, sampling, steering=steering, lora_request=lora)
         async for step in self._steps_from_outputs(outputs, n_logprobs):
             yield step
 
@@ -2621,9 +2649,12 @@ class VLLMModel:
         self,
         prompt_token_ids: Sequence[int],
         layers: Sequence[int] | None = None,
+        *,
+        lora_path: str | None = None,
     ) -> dict[int, torch.Tensor]:
         from vllm import SamplingParams  # pyright: ignore[reportMissingImports]
 
+        lora = self._lora_request(lora_path) if lora_path is not None else None
         # Native extraction reads what the forward produced, so like hook capture it needs every
         # token forwarded rather than served from cache.
         rid = self._new_request_id("np-resid")
@@ -2631,6 +2662,7 @@ class VLLMModel:
             self._prompt(prompt_token_ids, private_kv_for=rid),
             SamplingParams(max_tokens=1, temperature=0.0),
             request_id=rid,
+            lora_request=lora,
         )
         resid = read_resid_post_from_output(out, self._layer_ids)
         if layers is not None:
@@ -2646,6 +2678,7 @@ class VLLMModel:
         steering_spec: Any = None,
         detach: bool = True,
         rows: Sequence[int] | None = None,
+        lora_path: str | None = None,
     ) -> dict[Address, torch.Tensor]:
         """Async per-request worker-hook capture for a single prompt (concurrency-safe).
 
@@ -2663,6 +2696,9 @@ class VLLMModel:
         side of the process boundary, so no graph reaches back into the worker's forward. They are
         ordinary tensors, though, so a caller can build their own graph on top -- which is the
         ``downstream`` half of :attr:`grad_support`.
+
+        ``lora_path`` (vLLM only) runs the captured forward through that PEFT adapter, so every
+        point reads the adapted model; the engine needs ``max_lora_rank``.
         """
         if not detach:
             self.grad_support.require_through_forward()
@@ -2670,7 +2706,9 @@ class VLLMModel:
         self._require_capture_points(pts, "Activation capture")
         n_prompt = len(prompt_token_ids)
         picked = checked_rows(rows, n_prompt)
-        payload, static_cap = await self._captured_forward(prompt_token_ids, pts, steering_spec, picked)
+        payload, static_cap = await self._captured_forward(
+            prompt_token_ids, pts, steering_spec, picked, lora_path=lora_path
+        )
         out = decode_capture_payload(payload)
         _assert_points_captured(out, pts)
         if picked is not None and static_cap:
@@ -2724,6 +2762,7 @@ class VLLMModel:
         picked: list[int] | None,
         *,
         sets: list[dict] | None = None,
+        lora_path: str | None = None,
     ) -> tuple[Any, bool]:
         """One prompt's forward with ``pts`` registered; the rank-0 collect, and whether it was static.
 
@@ -2734,6 +2773,8 @@ class VLLMModel:
         from interp_engine.steer import steering_scope_for_call
 
         n_prompt = len(prompt_token_ids)
+        # Before any RPC, like the write's refusals below: a refused adapter leaves nothing registered.
+        lora = self._lora_request(lora_path) if lora_path is not None else None
         await self._ensure_engine()
         steering = steering_scope_for_call(self, steering_spec, what="a capture")
         rid = self._new_request_id("np-cap")
@@ -2749,6 +2790,7 @@ class VLLMModel:
                 self._prompt(prompt_token_ids, private_kv_for=rid),
                 SamplingParams(max_tokens=1, temperature=0.0),
                 request_id=rid,
+                lora_request=lora,
             )
         finally:
 
@@ -2770,6 +2812,7 @@ class VLLMModel:
         seed: int | None = None,
         steering_spec: Any = None,
         lens_intervention: dict | None = None,
+        lora_path: str | None = None,
     ) -> tuple[Any, dict[Address, torch.Tensor]]:
         """Generate + capture ``points`` at prompt AND generated positions (decode-time).
 
@@ -2782,7 +2825,8 @@ class VLLMModel:
         generation so captured residuals reflect the intervention; the block's ``position_mask``
         and ``generated`` are honoured. A lens intervention is a block of ``NormScaledAddSpec`` /
         ``AblateSpec`` / ``SwapSpec`` ops like any other. ``lens_intervention`` is the deprecated dict
-        form of such a block. Single request-locked use.
+        form of such a block. Single request-locked use. ``lora_path`` (vLLM only) runs the whole
+        generation, and so every captured row, through that PEFT adapter.
         """
         from vllm import SamplingParams  # pyright: ignore[reportMissingImports]
 
@@ -2790,6 +2834,7 @@ class VLLMModel:
 
         pts = _validate_hook_points(points, self._basis_if_loaded(), self.served_points)
         self._require_capture_points(pts, "Capture during generation")
+        lora = self._lora_request(lora_path) if lora_path is not None else None
         await self._ensure_engine()
         steering = _legacy_lens_steering(
             lens_intervention, steering_spec, "capture_generation"
@@ -2806,6 +2851,7 @@ class VLLMModel:
                 self._prompt(prompt_token_ids, private_kv_for=rid),
                 SamplingParams(max_tokens=max_tokens, temperature=temperature, seed=seed),
                 request_id=rid,
+                lora_request=lora,
             )
         finally:
             payloads = await _settle(
@@ -2827,6 +2873,7 @@ class VLLMModel:
         seed: int | None = None,
         steering_spec: Any = None,
         lens_intervention: dict | None = None,
+        lora_path: str | None = None,
     ):
         """Streaming :meth:`capture_generation`: yield ``(new_captures, token_ids)`` per step.
 
@@ -2844,8 +2891,8 @@ class VLLMModel:
 
         The engine is never blocked on the consumer: it keeps generating and the hooks keep
         accumulating, so falling behind costs nothing but latency. ``steering_spec`` and the
-        open ``steer()`` block behave exactly as in :meth:`capture_generation`, and so does the deprecated
-        ``lens_intervention``.
+        open ``steer()`` block behave exactly as in :meth:`capture_generation`, and so do the deprecated
+        ``lens_intervention`` and ``lora_path``.
         """
         from vllm import SamplingParams  # pyright: ignore[reportMissingImports]
 
@@ -2853,6 +2900,7 @@ class VLLMModel:
 
         pts = _validate_hook_points(points, self._basis_if_loaded(), self.served_points)
         self._require_capture_points(pts, "Streaming capture during generation")
+        lora = self._lora_request(lora_path) if lora_path is not None else None
         await self._ensure_engine()
         steering = _legacy_lens_steering(
             lens_intervention, steering_spec, "capture_generation_stream"
@@ -2878,7 +2926,7 @@ class VLLMModel:
         # union across the whole run is what can be checked, and only once it finishes.
         seen: set[Address] = set()
         try:
-            async for out in self.engine.generate(prompt, sp, rid):
+            async for out in self._engine_generate(prompt, sp, rid, lora):
                 token_ids = [int(t) for t in out.outputs[0].token_ids]
                 if static_cap:
                     payloads = await self.engine.collective_rpc("drain_static", args=(rid,))
