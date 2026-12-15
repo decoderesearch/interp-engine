@@ -184,7 +184,7 @@ def _install(looped: torch.nn.Module, layers: torch.nn.ModuleList) -> list[LoopV
     visits = [LoopVisit(layers[layer], v, layer, pass_) for v, (layer, pass_) in enumerate(plan.visits)]
     for visit in visits:
         visit.restarts = visit.visit_index == 0 or (visit.layer_index == plan.core_start and visit.pass_index > 0)
-    original = looped._run_layer  # pyright: ignore[reportAttributeAccessIssue]
+    original: Any = looped._run_layer  # pyright: ignore[reportAttributeAccessIssue]
     module = sys.modules.get(type(looped).__module__)
 
     def _run_layer(i: int, pass_idx: int, stack: torch.Tensor, num_blocks: int, *rest: Any, **kwargs: Any) -> Any:
@@ -205,8 +205,9 @@ def _install(looped: torch.nn.Module, layers: torch.nn.ModuleList) -> list[LoopV
                     if rest and rest[0] is not None:
                         # A pass restart hands in the prelude's mixes, formed once from the unsteered
                         # state: form them again from this one, as the loop formed them.
-                        mix = getattr(getattr(module, "attn_res", None), "_ie_original", None) or module.attn_res
-                        query = looped.attn_res.attn_queries[i - 1]  # pyright: ignore[reportAttributeAccessIssue]
+                        attn_res = getattr(module, "attn_res", None)
+                        mix: Any = getattr(attn_res, "_ie_original", None) or attn_res
+                        query = looped.attn_res.attn_queries[i - 1]  # pyright: ignore[reportAttributeAccessIssue, reportIndexIssue]
                         rest = (mix(stack[:num_blocks], partial, None, query, None, 0.0, True), *rest[1:])
             else:
                 visit.resid_in(partial)
@@ -261,12 +262,12 @@ def _size_inner_taps(visit: LoopVisit) -> None:
     attn = getattr(visit.physical, "attn", None)
     heads, kv_heads, head_dim = (getattr(attn, name, None) for name in ("num_heads", "num_kv_heads", "head_dim"))
     if isinstance(heads, int) and isinstance(head_dim, int):
-        visit.inner_taps["z"]._ie_width = heads * head_dim
+        visit.inner_taps["z"]._ie_width = heads * head_dim  # pyright: ignore[reportArgumentType]
     if isinstance(kv_heads, int) and isinstance(head_dim, int):
-        visit.inner_taps["value"]._ie_width = kv_heads * head_dim
+        visit.inner_taps["value"]._ie_width = kv_heads * head_dim  # pyright: ignore[reportArgumentType]
     weight = getattr(getattr(getattr(visit.physical, "mlp", None), "gate", None), "weight", None)
     if isinstance(weight, torch.Tensor):
-        visit.inner_taps["router_logits"]._ie_width = int(weight.shape[0])
+        visit.inner_taps["router_logits"]._ie_width = int(weight.shape[0])  # pyright: ignore[reportArgumentType]
 
 
 def _tap_attention_inputs(_m: torch.nn.Module, args: tuple) -> None:

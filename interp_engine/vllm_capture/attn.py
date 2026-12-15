@@ -9,6 +9,7 @@ rebuilds the softmax on the client. The masking rules it has to reproduce are in
 from __future__ import annotations
 
 import re
+from typing import Any
 
 import torch
 
@@ -138,7 +139,8 @@ def _capture_looped_attn(worker: object, model: torch.nn.Module, layers: list[in
         return _pre
 
     for visit in layers:
-        handles.append(layer_at(model, int(visit)).attn_tap.register_forward_pre_hook(_mk(int(visit))))
+        tap: Any = layer_at(model, int(visit)).attn_tap  # pyright: ignore[reportAttributeAccessIssue]
+        handles.append(tap.register_forward_pre_hook(_mk(int(visit))))
     worker._np_attn_capture = (store, handles, set(layers), "loop")  # type: ignore[attr-defined]
 
 
@@ -289,7 +291,8 @@ def worker_collect_attn(worker: object) -> dict[str, tuple]:
         model = _worker_model(worker)
         looped: dict[str, tuple] = {}
         for visit, rows in store.items():
-            looped.update(loop_attn_payload(layer_at(model, visit).physical.attn, visit, rows))
+            attn = layer_at(model, visit).physical.attn  # pyright: ignore[reportAttributeAccessIssue]
+            looped.update(loop_attn_payload(attn, visit, rows))
         return looped
     layer_list = _get_layers(_worker_model(worker))
     out: dict[str, tuple] = {}

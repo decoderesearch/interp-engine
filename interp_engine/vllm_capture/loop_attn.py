@@ -84,7 +84,7 @@ def _cached_kv(attn: Any, pass_idx: int, n: int) -> tuple[torch.Tensor, torch.Te
         return None
     md = metadata[layer_name]
     key_cache, value_cache = attn._split_kv_cache(kv_cache)
-    slots = md.slot_mapping[:n].long()
+    slots = md.slot_mapping[:n].long()  # pyright: ignore[reportAttributeAccessIssue]
     block = key_cache.shape[1]
     # A warmup or padded forward hands slots that address nothing (-1, or whatever an unfilled
     # buffer holds): read slot 0 for those and zero the row, rather than index out of the cache.
@@ -158,7 +158,7 @@ def tapped_inner_attention(attn: Any, original: Any, current_visit: Any, pinned:
 
         def _call(*a: Any, **kw: Any) -> Any:
             result = run(*a, **kw)
-            named = dict(zip(_ATTENTION_ARGS, a, strict=False))
+            named: dict[str, Any] = dict(zip(_ATTENTION_ARGS, a, strict=False))
             named.update(kw)
             with pinned(visit):
                 _taps(visit, named)
@@ -179,7 +179,7 @@ def tap_router(current_visit: Any) -> Any:
         visit = current_visit()
         if visit is None or not args or not wants(visit.inner_taps["router_logits"]):
             return
-        weight = mlp.gate.weight  # pyright: ignore[reportAttributeAccessIssue]
+        weight: torch.Tensor = mlp.gate.weight  # pyright: ignore[reportAttributeAccessIssue, reportAssignmentType]
         x = args[0]
         visit.inner_taps["router_logits"](torch.nn.functional.linear(x.float(), weight.float()))
 

@@ -90,7 +90,7 @@ class _Demux:
         # place a drain's rows on the global position axis (see worker_lens_capture_readout).
         self.lens_cursor: dict[str, int] = {}
         self.attn_layers: dict[str, set[int]] = {}
-        self.attn_store: dict[str, dict[int, list[tuple]]] = {}
+        self.attn_store: dict[str, dict[int, list[Any]]] = {}
         # Installed hooks: hook site -> [handle, refcount]. Keyed by site and not by address, so
         # two requests reading different streams of one point share a handle -- see `hook_site`.
         self.hooks: dict[Address, list] = {}

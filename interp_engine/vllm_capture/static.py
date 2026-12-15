@@ -1111,9 +1111,10 @@ def worker_install_static(worker: object) -> None:
             # QK-norm keeps its per-head shape from `_buffer_shape`; the override below is a flat
             # width, which is the wrong rank for it. `value` keeps its width for the same reason:
             # `_activation_width` would answer `d_model` for the fused projection.
-            if module is not None and isinstance(getattr(module, "_ie_width", None), int):
+            tap_width = getattr(module, "_ie_width", None) if module is not None else None
+            if isinstance(tap_width, int):
                 # A looped visit's inner tap (`vllm_capture.loop_attn`), sized for its own layer.
-                shape = (max_n, module._ie_width)
+                shape = (max_n, tap_width)
             elif (
                 module is not None
                 and address.name not in LAYER_RETURN_INDEX
@@ -1379,7 +1380,7 @@ def _wrap_module(
     all_pre, all_post = pre, post
     if any(k == "write" for _, k in actions):
         # Read by the looped trunk's residual taps (`vllm_capture.loop._may_write`), which write in place.
-        module._ie_static_writes = True  # pyright: ignore[reportAttributeAccessIssue]
+        module._ie_static_writes = True  # pyright: ignore[reportArgumentType]
 
     def wrapped(*args, **kwargs):  # noqa: ANN001
         pre, post = all_pre, all_post

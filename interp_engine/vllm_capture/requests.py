@@ -404,6 +404,7 @@ def _mk_attn_hook(demux: _Demux, site: Address):
 def _mk_loop_attn_hook(demux: _Demux, site: Address):
     """The looped counterpart of :func:`_mk_attn_hook`: each request's rows of the pattern's inputs."""
     layer = site.layer
+    assert layer is not None
 
     def _pre(_m, args):  # noqa: ANN001
         if len(args) < 6:
@@ -782,7 +783,8 @@ def worker_collect_attn_request(worker: object, req_id: str) -> dict[str, tuple]
         if not steps:
             continue
         if isinstance(steps[0], dict):
-            out.update(loop_attn_payload(layer_at(model, layer).physical.attn, layer, steps[0]))
+            attn = layer_at(model, layer).physical.attn  # pyright: ignore[reportAttributeAccessIssue]
+            out.update(loop_attn_payload(attn, layer, steps[0]))
             continue
         # Each rank holds its own heads of q/k/v; gathered here so rank 0 returns them all.
         q = gather_attn_role(layer_list[layer], "q", torch.cat([s[0] for s in steps], dim=0))

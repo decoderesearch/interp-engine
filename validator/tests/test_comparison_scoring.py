@@ -1587,7 +1587,7 @@ def test_the_loop_rows_are_asked_for_only_on_a_looped_trunk():
     repo's engines can address them."""
     from comparison.spec import LOOP_POINTS, POINTS, STREAM_POINTS
 
-    assert LOOP_POINTS == {"q_in", "k_in", "v_in", "q_message", "k_message", "v_message", "mlp_message"}
+    assert {"q_in", "k_in", "v_in", "q_message", "k_message", "v_message", "mlp_message"} == LOOP_POINTS
     assert set(points_for_streams(list(POINTS), 1, looped=True)) == set(POINTS) - STREAM_POINTS
     for point in LOOP_POINTS:
         assert POINTS[point]["engines"] == {"eager", "vllm", "vllm-static"}

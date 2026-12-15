@@ -484,6 +484,7 @@ def steer(
     grouped: dict[tuple[int, str, int | None, int | None], list[SteerSpec]] = {}
     modules: dict[tuple[int, str, int | None, int | None], torch.nn.Module] = {}
     loop = getattr(getattr(model, "arch", None), "loop", None)
+    passes = loop.passes if loop is not None else 1
     for eager_spec in eager_specs:
         occurrence = None
         if loop is not None and eager_spec.layer is not None:
@@ -524,7 +525,7 @@ def steer(
                     nonlocal consumed, calls
                     if occurrence is not None:
                         call, calls = calls, calls + 1
-                        if call % loop.passes != occurrence:
+                        if call % passes != occurrence:
                             return full
                     # Everything below operates on one stream's `d_model` slice when the group named
                     # one, so the masking and the two methods stay written against the shape they

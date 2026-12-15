@@ -1847,6 +1847,7 @@ class VLLMModel:
                     "and the sublayer points are served."
                 )
             loop = self.loop
+            assert loop is not None
             unsent = sorted(
                 {
                     str(a)
@@ -3553,6 +3554,8 @@ class VLLMModel:
         from vllm import SamplingParams  # pyright: ignore[reportMissingImports]
 
         loop = self.loop
+
+        assert loop is not None
         for layer in layers:
             loop.locate(int(layer))  # out of range is refused here, before any RPC
         await self._ensure_engine()
