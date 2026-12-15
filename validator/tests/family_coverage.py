@@ -170,6 +170,9 @@ KNOWN_NO_VALUE: dict[str, str] = {
     # Attention (MLA) from Deepseek V2". Same absence as the rest of this list, for the same reason.
     # (AXK2 is MLA too, and is not here because this table is scoped to what vLLM serves.)
     "AXK1ForCausalLM": "MLA: kv latent expanded in the forward",
+    # Native in transformers since the 5.2x line this sweep now locks. Its full-attention layers are
+    # MLA, and its linear-attention (KDA) layers have no value projection either.
+    "KimiLinearForCausalLM": "MLA: kv latent expanded in the forward",
 }
 
 # The eight state-space families above fetch a `causal-conv1d`/`mamba-ssm` kernel inside `__init__`, by
