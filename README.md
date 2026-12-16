@@ -64,6 +64,7 @@ cache[point]  # [batch, pos, ...]
 
 - **Looped models** (Inkling 2 Mini): each pass through a looped layer gets its own layer index, so `resid_post.20` is layer 8 on its second pass. `model.visit(layer, pass_)` converts. [Details](docs/SUPPORTED_POINTS.md#the-last-seven-rows-need-a-looped-trunk).
 - **LoRA adapters** (vLLM): load with `max_lora_rank=` and pass `lora_path=` to a capture or generation call to read the adapted model.
+- **Probes and SAE encoders**: `model.project(ids, [probe, sae])` reads linear probes and SAE encoders (ReLU, JumpReLU, TopK) in one forward; `project_generation_stream` gives their values token by token as the model generates. On vLLM the worker applies them, so only the values come back. Load SAEs in SAELens's format with `load_sae`, without installing SAELens. [Details](docs/USAGE.md#probes-and-sae-encoders).
 
 ### AI Agents
 
