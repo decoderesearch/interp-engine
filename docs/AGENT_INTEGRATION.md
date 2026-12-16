@@ -160,6 +160,8 @@ Keyed on the pattern you find in the source you are porting.
 | `HookedTransformer.from_pretrained(id)` | `EagerModel.from_pretrained(id)` | Then translate hook names — next row. |
 | `model.run_with_cache(...)["blocks.7.attn.hook_z"]` | `capture(model, tokens, [tlens_hook_to_point("blocks.7.attn.hook_z", model)])` | **Pass the model.** See the warning below. |
 | nnsight `with model.trace(...)` / `mlps_output[7]` | `nnsight_accessor_to_point("mlps_output[7]")` | Then `capture(model, ...)` or `await model.capture(...)`. |
+| `sae.encode(cache[sae.cfg.metadata.hook_name])` after a capture | `await model.project(ids, [from_saelens(sae, model=model)])` | One forward, and on vLLM the worker encodes, so `[n, d_sae]` crosses instead of `[n, d_model]`. A SAELens-format file loads without SAELens: `load_sae(repo, folder, model=model)`. Pass the model, as for hook names. |
+| `clf.decision_function(acts)` over captured rows (a scikit-learn probe) | `await model.project(ids, [linear_probe(point, clf.coef_, clf.intercept_, mean=scaler.mean_, scale=scaler.scale_)])` | The standardization is folded into the set exactly. Over a generation: `project_generation`, or `project_generation_stream` for one step per token. |
 | `model.unembed(model.ln_final(x))` | `await model.decode_residuals(x)` | The method normalizes softcapping across backends; the sync free function does not. |
 | a hand-rolled `for _ in range(n): model(...)` decode loop | `generate_stream(model, tokens)` | Yields a `GenStep` per token with logprobs, and logits on eager (rule 12). |
 | `asyncio.run(model.capture(...))` in a script, once per call | `sync = sync_model(model)`, then `sync.capture(...)` | One background loop for the model's lifetime, instead of a new one per call — which on vLLM would abandon the engine's tasks. |
@@ -290,6 +292,7 @@ mistake you made.
 | `vLLM worker-hook capture cannot serve points {bad}` | an eager-only point asked of vLLM | move to `backend="eager"`, or pick a served point |
 | `Capturing 'attn_probs' requires the model to be loaded with ...` | eager model built with a fused attention implementation | load with `attn_implementation="eager"` |
 | `ResidualBasisUnsupported` | this trunk carries several residual streams, and the request named no stream | name one (`resid_post.10.stream-2`), or use an API that can say which |
+| `SAE architecture ... has no single-matrix encoder a DirectionSet can hold` / `normalizes its input ... per row` | a gated SAE, or one whose input is layer-normed per row, given to `load_sae` / `from_saelens` | no `DirectionSet` reads what it reads: capture the point and run the SAE yourself |
 | `UnmappedHook` | a foreign hook name with no canonical equivalent | read the list in the message; do not invent a name (recipes above) |
 | `UnknownCoordinate` | an address carried a coordinate this version has no field for | version skew between processes — align the engine version on both |
 | `{key} fired twice in one forward pass` | one address resolved to a module invoked more than once | a re-entrant trunk; capture per-invocation or name a narrower address |

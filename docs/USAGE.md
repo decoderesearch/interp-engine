@@ -9,6 +9,7 @@ it says otherwise.
 - [Naming a point](#naming-a-point)
 - [Generate](#generate)
 - [Capture while generating](#capture-while-generating)
+- [Probes and SAE encoders](#probes-and-sae-encoders)
 - [Steer](#steer)
 - [Read the residual out through the unembed](#read-the-residual-out-through-the-unembed)
 - [Lifecycle](#lifecycle)
@@ -317,6 +318,85 @@ end. A consumer pairs a position with its id itself, and has both only once each
 async for new_rows, token_ids in model.capture_generation_stream(token_ids, ["resid_post.10"], max_tokens=8):
     ...
 ```
+
+## Probes and SAE encoders
+
+A probe or an SAE encoder is a set of directions read at one point: `nonlinearity(rows @ vectors.T +
+bias)`. `DirectionSet` holds exactly that, and `project` reads any number of them in one forward, on
+either backend. On vLLM the worker projects its own rows, so what crosses the process boundary is
+`[n, k]` values rather than `[n, d_model]` activations — a 16k-feature SAE over a long prompt costs
+the values only.
+
+```python
+from interp_engine import linear_probe, load_model, load_sae, sae_encoder
+
+
+async def read_probes(clf, scaler):
+    model = load_model("google/gemma-2-2b-it")
+    await model.warmup()
+    token_ids = model.to_tokens("The capital of France is")[0].tolist()
+
+    # A scikit-learn LogisticRegression trained on StandardScaler'd resid_post.10 rows. The scaler is
+    # folded into the vectors and bias, so the set reads raw rows and gives decision_function's logit.
+    probe = linear_probe("resid_post.10", clf.coef_, clf.intercept_, mean=scaler.mean_, scale=scaler.scale_)
+    # An SAE saved in SAELens's format (cfg.json + sae_weights.safetensors), from the Hub or a directory.
+    sae = load_sae("some-org/some-saes", "blocks.10.hook_resid_post", model=model)
+
+    logit, features = await model.project(token_ids, [probe, sae])
+    print(logit.shape, features.shape)  # [6, 1], [6, d_sae]: float32, one row per prompt token
+    await model.shutdown()
+```
+
+What each builder folds in, so the set reads what the original reads:
+
+| Builder | Takes | Reads |
+| --- | --- | --- |
+| `linear_probe(point, weight, bias, mean=, scale=)` | `[width]` or `[k, width]` weights, numpy or torch | `((x - mean) / scale) @ weight.T + bias`, the logit; pass `nonlinearity="relu"` for a ReLU probe |
+| `sae_encoder(point, W_enc, b_enc, b_dec=, threshold=, k=)` | `W_enc` as `[width, d_sae]` | `act((x - b_dec) @ W_enc + b_enc)`: ReLU, JumpReLU with `threshold`, TopK with `k` |
+| `load_sae(path_or_repo, folder, model=)` | a SAELens-format directory or Hub repo | a standard, JumpReLU or TopK SAE, at the point its `hook_name` names |
+| `from_saelens(sae, model=)` / `load_saelens(release, sae_id, model=)` | an SAE SAELens loaded, or a release it can load | the same, through SAELens; needs `pip install sae-lens` |
+
+The activations are SAELens's own: JumpReLU is `relu(pre) * (pre > threshold)`, and TopK keeps each
+row's `k` largest pre-activations through a ReLU and zeroes the rest. A TopK SAE trained with
+`rescale_acts_by_decoder_norm` has its decoder norms folded in. An encoder no single matrix can hold —
+gated, per-row `layer_norm` or `constant_norm_rescale` input normalization, a single-head `hook_z` —
+is refused with the reason rather than approximated.
+
+**Pass `model=` when loading an SAE.** The SAE names its point with a TransformerLens hook string, and
+`sae_hook_to_point` translates it; two of those names mean different tensors on sandwich-norm
+families, and only the model can say which (see [AGENT_INTEGRATION.md](AGENT_INTEGRATION.md#migration-recipes)).
+Or say where it reads yourself with `point=`.
+
+Several sets at one point share one capture, and the values come back in the order the sets were
+given. Steering applies as it does to `capture`: pass `steering_spec=`, or call inside a `steer()`
+block, and every set reads the steered forward.
+
+### Over a generation
+
+`project_generation` is `capture_generation` with the projection applied, and returns a
+`ProjectedGeneration`: the generated `token_ids`, and per set `[len(prompt) + len(generated) - 1, k]`
+values — one short of the total, for the same reason as above.
+
+```python
+got = await model.project_generation(token_ids, [probe, sae], max_tokens=16)
+print(model.to_string(got.token_ids), got.values[0][:, 0])
+```
+
+`project_generation_stream` yields one `ProjectionStep` per position, in order: `token_id` is the
+token at that position, `next_token_id` the one after it — which is how each generated token arrives —
+`is_generated`, and per set a `[k]` tensor. On vLLM the sets are sent to the worker once and each step
+is yielded as soon as its rows and its next token have both landed, so a probe can be watched token
+by token; eager yields every step at the end.
+
+```python
+async for step in model.project_generation_stream(token_ids, [probe], max_tokens=32):
+    if step.position >= len(token_ids) - 1:  # this position's forward sampled next_token_id
+        print(model.to_string([step.next_token_id]), float(step.values[0][0]))
+```
+
+The server serves both: `POST /v1/project` for a prompt, and `POST /v1/project/generate` for a
+generation, as an NDJSON stream of steps or, with `"stream": false`, the whole thing at once. A set on
+the wire is `{point, vectors, bias, nonlinearity, threshold, k_active}`, tensors as payloads or lists.
 
 ## Capture through a LoRA adapter
 
