@@ -17,7 +17,7 @@ import pytest
 import torch
 from harness import require_vllm
 
-from interp_engine import DirectionSet, SteeringSpec, sae_encoder
+from interp_engine import DirectionSet, SteeringSpec, load_sae, sae_encoder
 from interp_engine.address import Address
 from interp_engine.directions import apply_set
 from interp_engine.steer_specs import AddSpec, LayerSteeringSpec
@@ -35,6 +35,8 @@ MID = Address("resid_post", 6)
 LAST = Address("resid_post", 11)
 NEW = 6
 WIDTH = 768
+# gpt2-small res-jb 8/19692, the "France" latent; see tests/test_probe_semantics.py.
+FRANCE_SAE, FRANCE = ("jbloom/GPT2-Small-SAEs-Reformatted", "blocks.8.hook_resid_pre"), 19692
 
 
 def _sets() -> list[DirectionSet]:
@@ -85,6 +87,14 @@ async def _runs(model, ids: list[int]) -> dict:
     return out
 
 
+async def _france(model) -> list[tuple[int, float]]:
+    """The France latent over gpt2's greedy completion of a prompt it finishes with " France"."""
+    sae = load_sae(*FRANCE_SAE, model=model)
+    ids = model.to_tokens("Paris is the capital of")[0].tolist()  # with BOS, as the SAE was trained
+    steps = [s async for s in model.project_generation_stream(ids, [sae], max_tokens=NEW, temperature=0.0)]
+    return [(s.token_id, float(s.values[0][FRANCE])) for s in steps if s.is_generated]
+
+
 @pytest.fixture(scope="module")
 def runs():
     from transformers import AutoTokenizer
@@ -100,15 +110,21 @@ def runs():
         hooked = load_model(MODEL, backend="vllm", **load_kw)
         loop.run_until_complete(hooked.warmup())
         results["vllm"] = loop.run_until_complete(_runs(hooked, ids))
+        results["vllm"]["france"] = loop.run_until_complete(_france(hooked))
         loop.run_until_complete(hooked.shutdown())
         hooked = None
         gc.collect()
         torch.cuda.empty_cache()
         static = load_model(
-            MODEL, backend="vllm-static", static_points=[MID, LAST], static_writes=[Address("resid_post", 3)], **load_kw
+            MODEL,
+            backend="vllm-static",
+            static_points=[MID, LAST, Address("resid_pre", 8)],
+            static_writes=[Address("resid_post", 3)],
+            **load_kw,
         )
         loop.run_until_complete(static.warmup())
         results["vllm-static"] = loop.run_until_complete(_runs(static, ids))
+        results["vllm-static"]["france"] = loop.run_until_complete(_france(static))
         loop.run_until_complete(static.shutdown())
         yield results, len(ids)
     finally:
@@ -151,3 +167,13 @@ def test_steering_moved_the_reads(runs) -> None:
     plain, steered = results["vllm"]["plain"]["got"].values[0], results["vllm"]["steered"]["got"].values[0]
     n = min(len(plain), len(steered))
     assert not torch.allclose(plain[:n], steered[:n], atol=1e-2), "the steer must reach the probe at resid_post.11"
+
+
+@pytest.mark.parametrize("backend", ["vllm", "vllm-static"])
+def test_the_france_latent_lights_up_on_the_generated_france(runs, backend: str) -> None:
+    from transformers import AutoTokenizer
+
+    acts = runs[0][backend]["france"]
+    france = AutoTokenizer.from_pretrained(MODEL).encode(" France")
+    assert acts[0][0] == france[0] and acts[0][1] > 25, acts
+    assert all(v < 5 for _, v in acts[1:]), acts
