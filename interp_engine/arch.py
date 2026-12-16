@@ -767,6 +767,14 @@ class ArchSpec:
             raise ModuleNotFound(f"No query projection found on layer {layer} ({self.architecture})")
         return found[1]
 
+    def k_proj(self, layer: int) -> nn.Module:
+        """Key projection, ``n_kv_heads * head_dim`` wide on a GQA model. The sibling of :meth:`q_proj`."""
+        attn = self.attn_module(layer)
+        found = _first_attr(attn, facts.ATTN_K_PROJ_ATTRS)
+        if found is None:
+            raise ModuleNotFound(f"No key projection found on layer {layer} ({self.architecture})")
+        return found[1]
+
     def attn_out_gate_proj(self, layer: int) -> nn.Module | None:
         """A standalone attention-output gate projection (Afmoe, Laguna), or None.
 

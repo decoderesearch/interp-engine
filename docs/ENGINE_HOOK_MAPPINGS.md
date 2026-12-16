@@ -147,6 +147,53 @@ Scope's transcoders declare it as their SAELens `hook_name`, circuit-tracer's as
 Substituting `mlp_in` reads them off the wrong activations. Same reasoning one level down for
 `q_norm.hook_normalized`, in the table at the end.
 
+**`tlens_read` does all of that in one call**, and refuses where it would be wrong: on a LayerNorm
+family (TransformerLens' hook also subtracts the mean there) and on OLMo-2/3, which have no
+pre-sublayer norms at all — their `ln1`/`ln2` are the post-sublayer norms, and dividing the residual
+by its own RMS gave a cosine of 0.008 and -0.17 against `HookedTransformer` at OLMo-2-0425-1B layer 5.
+See [Reading a SAELens config](#reading-a-saelens-config-tlens_read) below.
+
+### `hook_q` and `hook_k` are model-aware, and need the model
+
+TransformerLens fires `attn.hook_q`/`attn.hook_k` on the projection's output, **before** any QK-norm
+and before RoPE (`HookedTransformer` applies `q_norm` to the hooked tensor; the 3.x bridge hooks
+`q_proj` itself). Which of our tensors that is depends on the family, so `tlens_hook_to_point`
+requires a model for these two and refuses without one:
+
+| family                                    | `blocks.5.attn.hook_q` is                                                                         |
+| ----------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| QK-norm (Qwen3, Gemma-3/4, OLMo-2/3)      | `q_norm_in` — the norm's input, never `q_norm_out`, which is a normalization later at equal shape |
+| no QK-norm, separate projections (Llama, Qwen2, Gemma-2) | the `q_proj` module's output, as a dotted-path address (eager backend only)        |
+| fused qkv (gpt2, GPT-NeoX, phi-3)         | refused: no module outputs the query alone; capture the fused module and `capture.split_fused_qkv` |
+
+A `q_proj` whose width is not `n_heads × head_dim` — the double-width query that also carries an
+output gate — is refused rather than named as the query. `hook_k` is the same with KV heads:
+TransformerLens fires it before any GQA repeat. All three readings were checked against
+`HookedTransformer` (TransformerLens 3.7) on Qwen3-0.6B, OLMo-2-0425-1B, gemma-3-270m and
+Qwen2.5-0.5B: relative error at most 2e-6 in fp32. Ours is flattened where TransformerLens' is
+`[batch, pos, head, d_head]`, except on a per-head QK-norm family.
+
+### Reading a SAELens config: `tlens_read`
+
+`tlens_hook_to_point` answers "which point is this hook". A SAELens config needs one more step:
+some hooks are reproduced rather than captured (`hook_normalized`), and `hook_head_index` selects one
+head of a per-head tensor whose head axis ours flattens. `tlens_read` is the plan for both:
+
+```python
+from interp_engine import capture, tlens_read
+
+read = tlens_read(sae.cfg.hook_name, model, head_index=sae.cfg.hook_head_index)
+cache = capture(model, tokens, [read.address])
+acts = read.apply(cache[read.address])  # what HookedTransformer's cache held, [:, :, head] if one was given
+```
+
+Everything `tlens_hook_to_point` maps, it maps the same way. A head index applies to `hook_z`,
+`hook_v`, `hook_q`, `hook_k` and the QK-norm boundaries, splits with the *layer's* head count and
+width (Gemma-4's full-attention layers are wider), and indexes KV heads for `hook_v`/`hook_k`. A head
+of `hook_pattern` is refused: its head is axis 1, so SAELens' `[:, :, head]` would select a query
+position. `apply` takes no model — everything it needs is resolved when the read is built — so it is
+the same on either backend.
+
 ### The block-level `hook_attn_in` and `hook_mlp_in` are the norm's input
 
 TransformerLens has two names each for the sublayer inputs, and they are a whole normalization apart.
@@ -575,9 +622,8 @@ path captures that module's **output** (`cache["model.layers.5.self_attn.q_proj"
 | TransformerLens                                                     | what it is                                                      | why we don't map it                                                                                                                                                                                                                                                                                                                                                     |
 | ------------------------------------------------------------------- | --------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `blocks.5.ln1.hook_scale`, `blocks.5.ln2.hook_scale`                | the RMS/LN scale factor                                         | It is an intermediate of the norm's arithmetic, not a module boundary, so there is nothing to hook. `ln2`'s boundaries are `resid_mid` (input) and `mlp_in` (output); `capture.rms_norm_parts` recovers the scale between them                                                                                                                                          |
-| `blocks.5.ln1.hook_normalized`, `blocks.5.ln2.hook_normalized`      | the normalized residual, before the norm's gain                 | Not a module boundary either: TL fires it between the divide and the weight multiply. Unmapped but **not unsupported** — `mappers.tlens_normalized_hook` gives the point to capture and `capture.pre_gain_normalized` the arithmetic; see [the note above](#a-norms-hook_normalized-is-not-the-sublayer-input), which matters because real transcoders are trained here |
+| `blocks.5.ln1.hook_normalized`, `blocks.5.ln2.hook_normalized`      | the normalized residual, before the norm's gain                 | Not a module boundary either: TL fires it between the divide and the weight multiply. Unmapped but **not unsupported** — `tlens_read` packages the capture and the arithmetic (`mappers.tlens_normalized_hook` and `capture.pre_gain_normalized` are the pieces); see [the note above](#a-norms-hook_normalized-is-not-the-sublayer-input), which matters because real transcoders are trained here |
 | `blocks.5.attn.q_norm.hook_scale`, `.hook_normalized`               | inside the QK-norm                                              | Same reason one level down: `q_norm_in`/`q_norm_out` are the boundaries and `rms_norm_parts` is the decomposition. TL's `hook_normalized` also sits between the divide and the gain multiply, so it is neither of those two points                                                                                                                                      |
-| `blocks.5.attn.hook_q`, `.hook_k`                                   | per-head q/k, pre-RoPE                                          | Reachable under other names rather than unmapped: on a QK-norm family they are `q_norm_in` (pre-norm) and `q_norm_out` (post-norm, pre-RoPE), per head where the family is; elsewhere a dotted path to `self_attn.q_proj` / `k_proj`, flattened                                                                                                                         |
 | `blocks.5.attn.hook_rot_q`, `.hook_rot_k`                           | q/k after RoPE                                                  | No such tensor crosses a module boundary: `transformers` applies RoPE inside the attention forward                                                                                                                                                                                                                                                                      |
 | `blocks.5.attn.hook_result`                                         | per-head output _after_ `W_O`                                   | It is `n_heads` times the size of `z`, which is why TL gates it behind a flag too. Computed on demand instead: `capture.head_contributions(model, cache, 5)` applies the split `W_O` to a captured `z`                                                                                                                                                                  |
 | `blocks.5.hook_q_input`, `.hook_k_input`, `.hook_v_input`           | per-head writable inputs (`use_split_qkv_input`)                | A TransformerLens parameterization rather than a place in the HF forward — the tensor exists only because TL splits the input per head to make it writable                                                                                                                                                                                                              |

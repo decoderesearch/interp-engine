@@ -81,12 +81,14 @@ from interp_engine.lens import (
 )
 from interp_engine.load import BACKENDS, VLLM_BACKENDS, load_model, vllm_installed
 from interp_engine.mappers import (
+    TlensRead,
     UnmappedHook,
     nnsight_accessor_to_point,
     point_to_nnsight_accessor,
     point_to_tlens_hook,
     tlens_hook_to_point,
     tlens_normalized_hook,
+    tlens_read,
 )
 from interp_engine.model import EagerModel, HubKernelUnsupported, deepgemm_fallback_kwargs
 from interp_engine.protocol import Completion, EmbedsSample, InterpModel, Point
@@ -246,6 +248,7 @@ __all__ = [
     "to_address",
     # Capture: one signature over either backend, dispatched on the model you pass.
     "Cache",
+    "TlensRead",
     "UnmappedHook",
     "attn_out_gate",
     "capture",
@@ -259,6 +262,7 @@ __all__ = [
     "point_to_tlens_hook",
     "tlens_hook_to_point",
     "tlens_normalized_hook",
+    "tlens_read",
     "per_head_value",
     "position_ids_from_mask",
     "pre_gain_normalized",
