@@ -32,10 +32,17 @@ import torch
 from interp_engine import facts
 from interp_engine._loop import refuse_foreign_loop
 from interp_engine.address import Address, format_address, to_address
-from interp_engine.api import DirectionSet, EngineDescription, LensSpec, LensStep
+from interp_engine.api import DirectionSet, EngineDescription, LensSpec, LensStep, ProjectedGeneration, ProjectionStep
 from interp_engine.autograd_support import GradSupport, vllm_grad_support
 from interp_engine.describe import describe_model
-from interp_engine.directions import check_directions, project_by_capture, to_wire
+from interp_engine.directions import (
+    StepPairer,
+    apply_set,
+    check_directions,
+    project_by_capture,
+    project_generation_by_capture,
+    to_wire,
+)
 from interp_engine.dispatch import refuse
 from interp_engine.loop import LoopPlan, loop_plan, visit_index
 from interp_engine.notebook_stdout import ensure_stdout_descriptor
@@ -3059,6 +3066,157 @@ class VLLMModel:
             # earliest the union above is known. A stream cut short by a disconnect is exempt:
             # it is allowed to be partial, and `completed` is what distinguishes the two.
             _assert_points_captured(seen, pts)
+
+    async def project_generation(
+        self,
+        prompt_token_ids: Sequence[int],
+        directions: Sequence[DirectionSet],
+        *,
+        max_tokens: int = 8,
+        temperature: float = 0.0,
+        seed: int | None = None,
+        steering_spec: Any = None,
+    ) -> ProjectedGeneration:
+        """Generate, projecting at prompt AND generated positions; the worker projects its own rows.
+
+        One request registered as :meth:`capture_generation` registers it, and one collect that
+        projects on the worker, so ``[n, k]`` crosses where a capture would send ``[n, width]``.
+        Steering is :meth:`capture_generation`'s.
+        """
+        from vllm import SamplingParams  # pyright: ignore[reportMissingImports]
+
+        if not self._projects_on_worker:
+            return await project_generation_by_capture(
+                self,
+                prompt_token_ids,
+                directions,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                seed=seed,
+                steering_spec=steering_spec,
+            )
+        addresses = check_directions(directions)
+        pts, rid, static_cap, registered = await self._open_projection(
+            prompt_token_ids, addresses, steering_spec, "Projection during generation"
+        )
+        wire = [to_wire(s) for s in directions]
+        try:
+            out = await self._run_one(
+                self._prompt(prompt_token_ids, private_kv_for=rid),
+                SamplingParams(max_tokens=max_tokens, temperature=temperature, seed=seed),
+                request_id=rid,
+            )
+        finally:
+            payloads = await _settle(
+                lambda: self.engine.collective_rpc("collect_projected", args=(rid, wire, static_cap)),
+                lambda: self._unregister_write(rid, registered),
+            )
+        payload = payloads[0] if isinstance(payloads, list | tuple) else payloads
+        token_ids = [int(t) for t in out.outputs[0].token_ids]
+        n_rows = len(prompt_token_ids) + len(token_ids) - 1
+        values = []
+        for i, address in enumerate(addresses):
+            if str(i) not in payload:
+                raise RuntimeError(f"vLLM captured no rows at {address} for DirectionSet {i}.")
+            got = decode_tensor_payload(payload[str(i)])
+            if int(got.shape[0]) != n_rows:
+                raise RuntimeError(
+                    f"vLLM projected {int(got.shape[0])} rows at {address} for a generation of {n_rows} positions."
+                )
+            values.append(got)
+        return ProjectedGeneration(token_ids=token_ids, values=values)
+
+    async def project_generation_stream(
+        self,
+        prompt_token_ids: Sequence[int],
+        directions: Sequence[DirectionSet],
+        *,
+        max_tokens: int = 8,
+        temperature: float = 0.0,
+        seed: int | None = None,
+        steering_spec: Any = None,
+    ) -> AsyncIterator[ProjectionStep]:
+        """:meth:`project_generation` as it lands: one step per position, as its rows and next id arrive.
+
+        The sets are sent to the worker once (``register_projection``) and every drain projects
+        with them, so each step costs ``[rows, k]`` across the process boundary. The engine is never
+        blocked on the consumer, as in :meth:`capture_generation_stream`.
+        """
+        from vllm import SamplingParams  # pyright: ignore[reportMissingImports]
+
+        pairer = StepPairer(prompt_token_ids, len(directions))
+        if not self._projects_on_worker:
+            addresses = check_directions(directions)
+            stream = self.capture_generation_stream(
+                prompt_token_ids,
+                list(dict.fromkeys(addresses)),
+                max_tokens=max_tokens,
+                temperature=temperature,
+                seed=seed,
+                steering_spec=steering_spec,
+            )
+            async for rows, token_ids in stream:
+                values = {i: apply_set(rows[a], s) for i, (a, s) in enumerate(zip(addresses, directions)) if a in rows}
+                for step in pairer.add(values, token_ids):
+                    yield step
+            pairer.check_complete()
+            return
+        addresses = check_directions(directions)
+        pts, rid, static_cap, registered = await self._open_projection(
+            prompt_token_ids, addresses, steering_spec, "Streaming projection during generation"
+        )
+
+        def decode(payloads: Any) -> dict[int, torch.Tensor]:
+            payload = payloads[0] if isinstance(payloads, list | tuple) else payloads
+            return {int(k): decode_tensor_payload(v) for k, v in payload.items()}
+
+        sp = SamplingParams(max_tokens=max_tokens, temperature=temperature, seed=seed)
+        prompt = self._prompt(prompt_token_ids, private_kv_for=rid)
+        token_ids: list[int] = []
+        completed = False
+        try:
+            await self.engine.collective_rpc("register_projection", args=(rid, [to_wire(s) for s in directions]))
+            async for out in self._engine_generate(prompt, sp, rid, None):
+                token_ids = [int(t) for t in out.outputs[0].token_ids]
+                drained = decode(await self.engine.collective_rpc("drain_projected", args=(rid, static_cap)))
+                for step in pairer.add(drained, token_ids):
+                    yield step
+            completed = True
+        finally:
+            # Deregister on every exit path (a client disconnect included), and keep whatever the
+            # last forward appended after the final drain, so no position is dropped.
+            async def release() -> None:
+                await self.engine.collective_rpc("release_projection", args=(rid,))
+                await self._unregister_write(rid, registered)
+
+            tail = decode(
+                await _settle(
+                    lambda: self.engine.collective_rpc("collect_projected", args=(rid, None, static_cap)), release
+                )
+            )
+        if completed:
+            for step in pairer.add(tail, token_ids):
+                yield step
+            pairer.check_complete()
+
+    async def _open_projection(
+        self, prompt_token_ids: Sequence[int], addresses: list[Address], steering_spec: Any, what: str
+    ) -> tuple[list[str], str, bool, Any]:
+        """Register a generation's capture of ``addresses`` and its steering: ``(pts, rid, static, write)``."""
+        from interp_engine.steer import steering_scope_for_call
+
+        pts = _validate_hook_points(list(dict.fromkeys(addresses)), self._basis_if_loaded(), self.served_points)
+        self._require_capture_points(pts, what)
+        await self._ensure_engine()
+        steering = steering_scope_for_call(self, steering_spec, what="a generation projection")
+        rid = self._new_request_id("np-projgen")
+        static_cap = self._use_static_capture()
+        registered = await self._register_write(rid, steering, prompt_token_ids, what="Steered generation")
+        if static_cap:
+            await self.engine.collective_rpc("register_static_capture", args=(rid, pts))
+        else:
+            await self.engine.collective_rpc("register_capture", args=(rid, pts))
+        return pts, rid, static_cap, registered
 
     async def lens_capture_readout_stream(
         self,

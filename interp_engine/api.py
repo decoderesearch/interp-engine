@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from interp_engine.steer import GenStep
 
 MANIFEST_VERSION = 1
-MANIFEST_DIGEST = "de6c4cae36f46d44"
+MANIFEST_DIGEST = "eb9dbf702e4a7d65"
 
 __all__ = [
     "DirectionSet",
@@ -31,6 +31,8 @@ __all__ = [
     "LensStep",
     "MANIFEST_DIGEST",
     "MANIFEST_VERSION",
+    "ProjectedGeneration",
+    "ProjectionStep",
 ]
 
 
@@ -102,7 +104,41 @@ class DirectionSet:
     bias: torch.Tensor | None = None
     """[k], added to the dot products."""
     nonlinearity: str = "none"
-    """none or relu, applied last."""
+    """Applied last, to the dot products plus the bias (the pre-activation). none; relu; jumprelu,
+    relu(pre) where pre > threshold and 0 elsewhere; topk, the k_active largest pre-activations
+    of each row through a relu and 0 elsewhere.
+    """
+    threshold: torch.Tensor | None = None
+    """[k], jumprelu only: a direction reads 0 unless its pre-activation exceeds this."""
+    k_active: int | None = None
+    """topk only, 1 <= k_active <= k. How many directions each row keeps."""
+
+
+@dataclass(frozen=True)
+class ProjectedGeneration:
+    """What project_generation returns."""
+
+    token_ids: list[int]
+    """The generated ids, the stop token included when one was sampled."""
+    values: list[torch.Tensor]
+    """Per DirectionSet, in order, [n_prompt_tokens + len(token_ids) - 1, k] float32. The last
+    sampled token is never fed back through the model, so it has no row.
+    """
+
+
+@dataclass(frozen=True)
+class ProjectionStep:
+    """One position's projections, as project_generation_stream yields them."""
+
+    position: int
+    token_id: int
+    """The token at this position, whose forward the values read."""
+    next_token_id: int
+    """The token after it, the prompt's next or the one sampled from this position."""
+    is_generated: bool
+    """Whether token_id was generated rather than part of the prompt."""
+    values: list[torch.Tensor]
+    """Per DirectionSet, in order, [k] float32."""
 
 
 @runtime_checkable
@@ -201,6 +237,41 @@ class EngineAPI(Protocol):
         float32, the rows' dot products with the vectors, plus the bias, through the
         nonlinearity. Where a worker runs the forward, it projects the rows, so only the values
         cross.
+        """
+        ...
+
+    async def project_generation(
+        self,
+        prompt_token_ids: Sequence[int],
+        directions: Sequence[DirectionSet],
+        *,
+        max_tokens: int = 8,
+        temperature: float = 0.0,
+        seed: int | None = None,
+        steering_spec: Any = None,
+    ) -> ProjectedGeneration:
+        """Generate, reading each DirectionSet at the prompt AND the generated positions: project's
+        values over the rows capture_generation would return. Where a worker runs the forward, it
+        projects its own rows, so only the values cross. With steering, or inside a steer()
+        block, the generation and every read are steered.
+        """
+        ...
+
+    def project_generation_stream(
+        self,
+        prompt_token_ids: Sequence[int],
+        directions: Sequence[DirectionSet],
+        *,
+        max_tokens: int = 8,
+        temperature: float = 0.0,
+        seed: int | None = None,
+        steering_spec: Any = None,
+    ) -> AsyncIterator[ProjectionStep]:
+        """project_generation as a stream: one ProjectionStep per position, in order, from 0 to
+        n_prompt_tokens + len(generated) - 2. A step's next_token_id is how a generated token
+        arrives, so the last generated token is the last step's next_token_id. Each step is
+        yielded once its rows and its next token have both landed, so the read-out can be watched
+        as the generation runs.
         """
         ...
 

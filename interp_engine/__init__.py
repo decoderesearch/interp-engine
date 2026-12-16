@@ -16,7 +16,7 @@ from interp_engine.address import (
     parse_address,
     to_address,
 )
-from interp_engine.api import EngineAPI
+from interp_engine.api import DirectionSet, EngineAPI, ProjectedGeneration, ProjectionStep
 from interp_engine.arch import (
     ArchSpec,
     Quirks,
@@ -86,11 +86,19 @@ from interp_engine.mappers import (
     nnsight_accessor_to_point,
     point_to_nnsight_accessor,
     point_to_tlens_hook,
+    sae_hook_to_point,
     tlens_hook_to_point,
     tlens_normalized_hook,
     tlens_read,
 )
 from interp_engine.model import EagerModel, HubKernelUnsupported, deepgemm_fallback_kwargs
+from interp_engine.probes import (
+    from_saelens,
+    linear_probe,
+    load_sae,
+    load_saelens,
+    sae_encoder,
+)
 from interp_engine.protocol import Completion, EmbedsSample, InterpModel, Point
 from interp_engine.residual_basis import (
     RESIDUAL_POINTS,
@@ -284,6 +292,17 @@ __all__ = [
     "eager_residual_basis",
     "reduce_streams",
     "vllm_residual_basis",
+    # Reading directions: probes and SAE encoders, read by `project` / `project_generation` on any
+    # backend, projected on the vLLM worker so only the values cross.
+    "DirectionSet",
+    "ProjectedGeneration",
+    "ProjectionStep",
+    "from_saelens",
+    "linear_probe",
+    "load_sae",
+    "load_saelens",
+    "sae_encoder",
+    "sae_hook_to_point",
     # Steering. Every method's arithmetic is one delta function, shared with the vLLM worker.
     "STEER_METHODS",
     "AblateSpec",

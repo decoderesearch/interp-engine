@@ -375,8 +375,16 @@ def _capture_eager(
     detach: bool = True,
     attention_mask: torch.Tensor | None = None,
     position_ids: torch.Tensor | None = None,
+    use_cache: bool = False,
+    past_key_values: Any = None,
 ) -> Cache:
-    """Capture in-process off the live module tree. See :func:`capture`."""
+    """Capture in-process off the live module tree. See :func:`capture`.
+
+    ``use_cache=True`` makes this one step of a cached generation: the forward runs with
+    ``past_key_values`` (``None`` on the prefill), ``tokens`` are only the new ids, and every tensor
+    covers only their rows. ``cache.output`` then carries the logits and the grown cache for the next step. Attention
+    points are refused there, since their key axis would cover the whole cache.
+    """
     # Placed here rather than by each caller: these ids go straight into `hf_model`, so a list or a
     # host tensor -- both documented inputs -- fails on every accelerator otherwise, through either
     # entry point that shares this body. A tensor already on the device is unmoved.
@@ -403,6 +411,8 @@ def _capture_eager(
     )
     hookable += borrowed
 
+    if use_cache and (wants_attn or score_layers):
+        raise ValueError("attn_probs and attn_scores are not read during a cached generation step.")
     if wants_attn and not model.eager_attention:
         raise ValueError(
             "Capturing 'attn_probs' requires the model to be loaded with "
@@ -513,8 +523,9 @@ def _capture_eager(
                 input_ids,
                 attention_mask=mask,
                 output_attentions=wants_attn,
-                use_cache=False,
+                use_cache=use_cache,
                 **extra,
+                **({"past_key_values": past_key_values} if use_cache else {}),
             )
         cache.output = output
         for layer, tensor in scores.items():

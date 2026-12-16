@@ -62,8 +62,23 @@ files and why they are where they are.
   loop declares, and travel with the request on vLLM (`worker_register_steering`'s
   `skip_positions` / `steer_generated`); `tests/test_steer_scope.py` checks the rows on eager, in
   closed form, and `tests/test_vllm_capture_gpu.py` holds vLLM to them.
+- `directions.py` — `project`'s arithmetic: a `DirectionSet` is `nonlinearity(rows @ vectors.T +
+  bias)` at one point, and `apply_directions` is the one copy of it (none, ReLU, and SAELens's JumpReLU
+  and TopK), run by eager after a capture and by the vLLM worker on its own rows
+  (`vllm_capture/project.py`), so only `[n, k]` values cross `collective_rpc`. A generation sends
+  its sets to the worker once (`register_projection`) and drains values per step; `StepPairer`
+  pairs those values with the sampled ids into `project_generation_stream`'s per-position steps.
+  Eager's stream pairs the same way from inside `steer.eager_steps`, whose `forward` is a cached-step
+  `capture._capture_eager` (`use_cache=True`); `tests/test_project_generation_eager.py` holds it to
+  the read-after `project_generation`, plain and steered. `tests/test_directions.py` holds both
+  vLLM halves to the same arithmetic on CPU.
+- `probes.py` — builders for `DirectionSet`s: `linear_probe` (with a standardization folded in),
+  `sae_encoder` (`b_dec` folded into the bias), `load_sae` for SAELens-format files without SAELens,
+  and `from_saelens` / `load_saelens`, which import SAELens lazily — it is never a dependency. Each
+  folds exactly or refuses; `tests/test_probes.py` checks each against the original's arithmetic.
 - `mappers.py` — translation between canonical points and other frameworks' names:
-  TransformerLens hook strings and nnsight/nnterp accessors, both directions. See [Porting from
+  TransformerLens hook strings and nnsight/nnterp accessors, both directions, and an SAE's
+  `hook_name` (`sae_hook_to_point`), which is the same TransformerLens string. See [Porting from
   TransformerLens, nnsight or nnterp](PORTING.md#porting-from-transformerlens-nnsight-or-nnterp).
 - `autograd_support.py` — the `GradSupport` verdict: whether a model can give you gradients, and
   which specific thing is blocking it. Pure config arithmetic, so it is safe to call before

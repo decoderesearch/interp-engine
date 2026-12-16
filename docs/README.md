@@ -4,7 +4,7 @@ Which doc answers which question. Start at [USAGE.md](USAGE.md) if you have not 
 
 | doc                                                | when you need it                                                                               |
 | -------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| [USAGE.md](USAGE.md)                               | install, load a model, capture, generate, LoRA, steer, lens — start here                       |
+| [USAGE.md](USAGE.md)                               | install, load a model, capture, generate, probes and SAEs, LoRA, steer, lens — start here                       |
 | [SUPPORTED_POINTS.md](SUPPORTED_POINTS.md)         | every point, its width, and whether each backend can serve it                                  |
 | [ENGINE_HOOK_MAPPINGS.md](ENGINE_HOOK_MAPPINGS.md) | every point mapped across interp-engine, TransformerLens and nnsight                           |
 | [PORTING.md](PORTING.md)                           | translating code from TransformerLens, nnsight or nnterp                                       |

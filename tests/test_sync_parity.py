@@ -40,6 +40,7 @@ RETURN_DIFFERS = {
         "AsyncIterator[tuple[dict[Address, torch.Tensor], list[int]]]",
         "Iterator[tuple[dict[Address, torch.Tensor], list[int]]]",
     ),
+    "project_generation_stream": ("AsyncIterator[ProjectionStep]", "Iterator[ProjectionStep]"),
 }
 
 

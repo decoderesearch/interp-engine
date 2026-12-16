@@ -48,6 +48,39 @@ def test_an_encoder_adds_its_bias_then_applies_its_relu() -> None:
     assert (got == 0).any(), "the seed must exercise the ReLU"
 
 
+def test_jumprelu_is_saelens_relu_times_the_threshold_mask() -> None:
+    rows, v, b = _rows(N, D), _rows(64, D, seed=1), _rows(64, seed=2)
+    threshold = _rows(64, seed=3) * 3
+    got = directions.apply_directions(rows, v, b, "jumprelu", threshold=threshold)
+    pre = rows @ v.T + b
+    torch.testing.assert_close(got, torch.relu(pre) * (pre > threshold).float())
+    assert ((pre > 0) & (pre <= threshold)).any(), "the seed must exercise the threshold"
+    assert ((pre < 0) & (pre > threshold)).any(), "and a negative threshold, where the relu still zeroes"
+
+
+def test_topk_keeps_the_k_largest_pre_activations_through_a_relu() -> None:
+    rows, v, b = _rows(N, D), _rows(8, D, seed=1), _rows(8, seed=2)
+    got = directions.apply_directions(rows, v, b, "topk", k_active=3)
+    pre = rows @ v.T + b
+    top = pre.topk(3, dim=-1)
+    want = torch.zeros_like(pre).scatter(-1, top.indices, top.values.relu())
+    torch.testing.assert_close(got, want)
+    assert ((got != 0).sum(-1) <= 3).all()
+
+
+def test_topk_projects_a_stream_stack_per_row() -> None:
+    rows, v = _rows(N, 3, D), _rows(8, D, seed=1)
+    got = directions.apply_directions(rows, v, None, "topk", k_active=2)
+    torch.testing.assert_close(got[:, 1], directions.apply_directions(rows[:, 1], v, None, "topk", k_active=2))
+
+
+def test_an_activation_missing_its_parameter_is_refused_where_it_runs() -> None:
+    with pytest.raises(ValueError, match="threshold"):
+        directions.apply_directions(_rows(N, D), _rows(2, D), nonlinearity="jumprelu")
+    with pytest.raises(ValueError, match="k_active"):
+        directions.apply_directions(_rows(N, D), _rows(2, D), nonlinearity="topk")
+
+
 def test_low_precision_rows_are_projected_in_float32() -> None:
     rows, v = _rows(N, D).to(torch.bfloat16), _rows(2, D, seed=1)
     got = directions.apply_directions(rows, v)
@@ -75,6 +108,15 @@ def test_directions_of_the_wrong_width_are_refused() -> None:
         (DirectionSet("resid_post.3", _rows(0, D)), r"k >= 1"),
         (DirectionSet("resid_post.3", _rows(2, D), bias=_rows(3)), r"bias must be \[2\]"),
         (DirectionSet("resid_post.3", _rows(2, D), nonlinearity="gelu"), "nonlinearity"),
+        (DirectionSet("resid_post.3", _rows(2, D), nonlinearity="jumprelu"), "threshold goes with"),
+        (DirectionSet("resid_post.3", _rows(2, D), threshold=_rows(2)), "threshold goes with"),
+        (
+            DirectionSet("resid_post.3", _rows(2, D), nonlinearity="jumprelu", threshold=_rows(3)),
+            r"threshold must be \[2\]",
+        ),
+        (DirectionSet("resid_post.3", _rows(2, D), nonlinearity="topk"), "k_active goes with"),
+        (DirectionSet("resid_post.3", _rows(2, D), k_active=1), "k_active goes with"),
+        (DirectionSet("resid_post.3", _rows(2, D), nonlinearity="topk", k_active=3), r"k_active must be in \[1, 2\]"),
     ],
 )
 def test_a_malformed_set_is_refused(s: DirectionSet, match: str) -> None:
@@ -139,10 +181,99 @@ def test_the_worker_projects_its_own_rows_and_sends_only_the_values(
     )
 
 
+@pytest.mark.parametrize(
+    "s",
+    [
+        DirectionSet(
+            "resid_post.3",
+            _rows(4, D, seed=1),
+            bias=_rows(4, seed=2),
+            nonlinearity="jumprelu",
+            threshold=_rows(4, seed=3),
+        ),
+        DirectionSet("resid_post.3", _rows(4, D, seed=1), nonlinearity="topk", k_active=2),
+    ],
+)
+def test_every_field_survives_the_wire(s: DirectionSet) -> None:
+    back = directions.from_wire(directions.to_wire(s))
+    rows = _rows(N, D)
+    assert (back.nonlinearity, back.k_active) == (s.nonlinearity, s.k_active)
+    torch.testing.assert_close(directions.apply_set(rows, back), directions.apply_set(rows, s))
+
+
+@pytest.mark.parametrize("static", [False, True])
+def test_a_generation_registers_its_sets_once_and_drains_values(monkeypatch: pytest.MonkeyPatch, static: bool) -> None:
+    """The streaming RPCs: sets held on the worker, each drain projects only what is new."""
+    chunks = [{"resid_post.3": _rows(3, D)}, {}, {"resid_post.3": _rows(1, D, seed=7)}]
+    tail = {"resid_post.3": _rows(1, D, seed=8)}
+    monkeypatch.setattr(
+        worker_project, "drain_static_rows" if static else "drain_request_rows", lambda w, r: chunks.pop(0)
+    )
+    monkeypatch.setattr(worker_project, "collect_static_rows" if static else "collect_request_rows", lambda w, r: tail)
+    worker = type("W", (), {})()
+    s = _encoder()
+    worker_project.worker_register_projection(worker, "rid", [directions.to_wire(s)])
+    got = [worker_project.worker_drain_projected(worker, "rid", static) for _ in range(3)]
+    assert [set(g) for g in got] == [{"0"}, set(), {"0"}]
+    assert tuple(decode_tensor_payload(got[0]["0"]).shape) == (3, 4)
+    last = worker_project.worker_collect_projected(worker, "rid", None, static)
+    torch.testing.assert_close(decode_tensor_payload(last["0"]), directions.apply_set(tail["resid_post.3"], s))
+    with pytest.raises(RuntimeError, match="register_projection"):
+        worker_project.worker_drain_projected(worker, "rid", static)
+    worker_project.worker_release_projection(worker, "rid")  # idempotent once collected
+
+
+# --- steps: rows and ids paired per position ----------------------------------------------------
+def test_steps_wait_for_both_the_rows_and_the_next_token() -> None:
+    prompt = [10, 11, 12]
+    pairer = directions.StepPairer(prompt, 2)
+    a, b = _rows(6, 2), _rows(6, 1, seed=1)
+    assert [s.position for s in pairer.add({0: a[:3], 1: b[:3]}, [])] == [0, 1]
+    # Position 2's next token is the first generated one.
+    first = pairer.add({}, [20])
+    assert [(s.position, s.token_id, s.next_token_id, s.is_generated) for s in first] == [(2, 12, 20, False)]
+    # One set's rows can land before the other's.
+    assert pairer.add({0: a[3:5]}, [20, 21, 22]) == []
+    steps = pairer.add({1: b[3:5]}, [20, 21, 22])
+    assert [(s.position, s.token_id, s.next_token_id, s.is_generated) for s in steps] == [
+        (3, 20, 21, True),
+        (4, 21, 22, True),
+    ]
+    torch.testing.assert_close(steps[1].values[0], a[4])
+    torch.testing.assert_close(steps[1].values[1], b[4])
+    pairer.check_complete()
+
+
+def test_a_short_generation_is_named_not_truncated() -> None:
+    pairer = directions.StepPairer([1, 2], 1)
+    pairer.add({0: _rows(2, 1)}, [3, 4])
+    with pytest.raises(RuntimeError, match="2 of the generation's 3 positions"):
+        pairer.check_complete()
+
+
+def test_eager_streams_the_same_values_project_generation_returns() -> None:
+    class _Generating:
+        async def capture_generation(self, ids: Any, points: list[Address], **kw: Any) -> Any:
+            completion = type("C", (), {"token_ids": [7, 8, 9]})()
+            return completion, {p: _rows(len(ids) + 2, D) for p in points}
+
+    s = _encoder()
+    got = asyncio.run(
+        directions.project_generation_by_capture(
+            _Generating(), [1, 2, 3], [s], max_tokens=3, temperature=0.0, seed=None, steering_spec=None
+        )
+    )
+    assert got.token_ids == [7, 8, 9] and tuple(got.values[0].shape) == (5, 4)
+    steps = directions.steps_of([1, 2, 3], got)
+    assert [s.next_token_id for s in steps] == [2, 3, 7, 8, 9]
+    torch.testing.assert_close(torch.stack([st.values[0] for st in steps]), got.values[0])
+
+
 def test_the_wire_names_a_point_as_the_worker_keys_it() -> None:
     wire = directions.to_wire(DirectionSet("resid_post.3", _rows(1, D)))
     assert wire["point"] == format_address(Address("resid_post", 3))
     assert wire["bias"] is None and wire["nonlinearity"] == "none"
+    assert wire["threshold"] is None and wire["k_active"] is None
 
 
 # --- the vLLM client ----------------------------------------------------------------------------
@@ -200,3 +331,85 @@ def test_a_worker_without_the_rpc_captures_then_projects_on_the_client() -> None
     got = asyncio.run(model.project(list(range(N)), [s]))
     assert not seen
     torch.testing.assert_close(got[0], directions.apply_directions(rows, s.vectors, s.bias, "relu"))
+
+
+# --- the vLLM client over a generation ------------------------------------------------------------
+class _Out:
+    def __init__(self, ids: list[int]) -> None:
+        self.outputs = [type("O", (), {"token_ids": ids})()]
+
+
+def _generating_vllm(replies: dict[str, list[Any]], gen: list[int]) -> tuple[VLLMModel, list[tuple[str, tuple]]]:
+    """A VLLMModel with no engine: each RPC answers from ``replies`` in order, the generation yields ``gen``."""
+    model, _ = _vllm({})
+    calls: list[tuple[str, tuple]] = []
+
+    async def rpc(name: str, args: tuple = ()) -> Any:
+        calls.append((name, args))
+        return [replies[name].pop(0)] if name in replies else None
+
+    async def open_projection(ids: Any, addresses: Any, steering: Any, what: str) -> tuple:
+        return ["resid_post.3"], "rid", False, None
+
+    async def run_one(prompt: Any, sp: Any, request_id: str) -> _Out:
+        return _Out(gen)
+
+    async def engine_generate(prompt: Any, sp: Any, rid: str, lora: Any):
+        for i in range(1, len(gen) + 1):
+            yield _Out(gen[:i])
+
+    async def unregister(rid: str, registered: Any) -> None:
+        calls.append(("unregister", (rid,)))
+
+    model.engine = type("E", (), {"collective_rpc": staticmethod(rpc)})()
+    model._open_projection = open_projection  # type: ignore[method-assign]
+    model._run_one = run_one  # type: ignore[method-assign]
+    model._engine_generate = engine_generate  # type: ignore[method-assign]
+    model._unregister_write = unregister  # type: ignore[method-assign]
+    model._prompt = lambda ids, private_kv_for: ids  # type: ignore[method-assign]
+    return model, calls
+
+
+@pytest.fixture
+def _vllm_sampling(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``SamplingParams`` without vLLM installed: the client only builds one and hands it on."""
+    import sys
+    import types
+
+    if "vllm" not in sys.modules:
+        monkeypatch.setitem(sys.modules, "vllm", types.SimpleNamespace(SamplingParams=lambda **kw: kw))
+
+
+@pytest.mark.usefixtures("_vllm_sampling")
+def test_a_generation_projects_on_the_worker_and_checks_the_row_count() -> None:
+    values = _rows(N + 2, 4)
+    model, calls = _generating_vllm({"collect_projected": [{"0": encode_tensor_payload(values)}]}, [7, 8, 9])
+    got = asyncio.run(model.project_generation(list(range(N)), [_encoder()], max_tokens=3))
+    assert got.token_ids == [7, 8, 9]
+    torch.testing.assert_close(got.values[0], values)
+    name, args = calls[0]
+    assert name == "collect_projected" and args[1][0]["nonlinearity"] == "relu", "the sets ride with the collect"
+
+    short, _ = _generating_vllm({"collect_projected": [{"0": encode_tensor_payload(values[:-1])}]}, [7, 8, 9])
+    with pytest.raises(RuntimeError, match="generation of 7 positions"):
+        asyncio.run(short.project_generation(list(range(N)), [_encoder()], max_tokens=3))
+
+
+@pytest.mark.usefixtures("_vllm_sampling")
+def test_a_streamed_generation_sends_its_sets_once_and_pairs_each_position() -> None:
+    values = _rows(N + 2, 4)
+    drains = [{"0": encode_tensor_payload(values[:N])}, {}, {"0": encode_tensor_payload(values[N : N + 1])}]
+    tail = {"0": encode_tensor_payload(values[N + 1 :])}
+    model, calls = _generating_vllm({"drain_projected": drains, "collect_projected": [tail]}, [7, 8, 9])
+
+    async def run() -> list:
+        return [s async for s in model.project_generation_stream(list(range(N)), [_encoder()], max_tokens=3)]
+
+    steps = asyncio.run(run())
+    assert [s.position for s in steps] == list(range(N + 2))
+    assert [s.next_token_id for s in steps[N - 1 :]] == [7, 8, 9]
+    torch.testing.assert_close(torch.stack([s.values[0] for s in steps]), values)
+    names = [c[0] for c in calls]
+    assert names.count("register_projection") == 1 and names.count("drain_projected") == 3
+    assert ("collect_projected", ("rid", None, False)) in calls, "the final collect uses the held sets"
+    assert names[-2:] == ["release_projection", "unregister"]

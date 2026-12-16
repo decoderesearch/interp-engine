@@ -134,7 +134,47 @@ records:
       nonlinearity:
         type: str
         default: none
-        doc: none or relu, applied last.
+        doc: >-
+          Applied last, to the dot products plus the bias (the pre-activation). none; relu; jumprelu,
+          relu(pre) where pre > threshold and 0 elsewhere; topk, the k_active largest pre-activations
+          of each row through a relu and 0 elsewhere.
+      threshold:
+        type: "tensor?"
+        default: null
+        doc: "[k], jumprelu only: a direction reads 0 unless its pre-activation exceeds this."
+      k_active:
+        type: "int?"
+        default: null
+        doc: topk only, 1 <= k_active <= k. How many directions each row keeps.
+
+  ProjectedGeneration:
+    doc: What project_generation returns.
+    fields:
+      token_ids:
+        type: "list[int]"
+        doc: The generated ids, the stop token included when one was sampled.
+      values:
+        type: "list[tensor]"
+        doc: >-
+          Per DirectionSet, in order, [n_prompt_tokens + len(token_ids) - 1, k] float32. The last
+          sampled token is never fed back through the model, so it has no row.
+
+  ProjectionStep:
+    doc: One position's projections, as project_generation_stream yields them.
+    fields:
+      position: {type: int}
+      token_id:
+        type: int
+        doc: The token at this position, whose forward the values read.
+      next_token_id:
+        type: int
+        doc: The token after it, the prompt's next or the one sampled from this position.
+      is_generated:
+        type: bool
+        doc: Whether token_id was generated rather than part of the prompt.
+      values:
+        type: "list[tensor]"
+        doc: Per DirectionSet, in order, [k] float32.
 
 operations:
   # --- identity and shape --------------------------------------------------------------------
@@ -305,6 +345,81 @@ operations:
               vectors: {randn: {shape: [8, "{d_model}"], seed: 1}}
               bias: {randn: {shape: [8], seed: 2}}
               nonlinearity: relu
+        compare: capture
+      - name: jumprelu_encoder
+        inputs:
+          prompt_token_ids: {prompt: "The capital of France is"}
+          directions:
+            - point: "resid_post.{mid}"
+              vectors: {randn: {shape: [16, "{d_model}"], seed: 10}}
+              bias: {randn: {shape: [16], seed: 11}}
+              threshold: {randn: {shape: [16], seed: 12}}
+              nonlinearity: jumprelu
+        compare: capture
+      - name: topk_encoder
+        inputs:
+          prompt_token_ids: {prompt: "The capital of France is"}
+          directions:
+            - point: "resid_post.{mid}"
+              vectors: {randn: {shape: [16, "{d_model}"], seed: 13}}
+              bias: {randn: {shape: [16], seed: 14}}
+              nonlinearity: topk
+              k_active: 4
+        compare: capture
+
+  project_generation:
+    kind: async
+    params:
+      prompt_token_ids: {type: token_ids, positional: true}
+      directions: {type: "list[DirectionSet]", positional: true}
+      max_tokens: {type: int, default: 8}
+      temperature: {type: float, default: 0.0}
+      seed: {type: "uint64?", default: null}
+      steering: {type: "steering?", default: null, python_name: steering_spec}
+    returns: ProjectedGeneration
+    doc: >-
+      Generate, reading each DirectionSet at the prompt AND the generated positions: project's
+      values over the rows capture_generation would return. Where a worker runs the forward, it
+      projects its own rows, so only the values cross. With steering, or inside a steer() block,
+      the generation and every read are steered.
+    cases:
+      - name: probe_and_encoder_greedy
+        inputs:
+          prompt_token_ids: {prompt: "The capital of France is"}
+          directions:
+            - point: "resid_post.{mid}"
+              vectors: {randn: {shape: [1, "{d_model}"], seed: 20}}
+            - point: "resid_post.{last}"
+              vectors: {randn: {shape: [8, "{d_model}"], seed: 21}}
+              bias: {randn: {shape: [8], seed: 22}}
+              nonlinearity: relu
+          max_tokens: 4
+        compare: capture
+
+  project_generation_stream:
+    kind: stream
+    params:
+      prompt_token_ids: {type: token_ids, positional: true}
+      directions: {type: "list[DirectionSet]", positional: true}
+      max_tokens: {type: int, default: 8}
+      temperature: {type: float, default: 0.0}
+      seed: {type: "uint64?", default: null}
+      steering: {type: "steering?", default: null, python_name: steering_spec}
+    returns: "stream[ProjectionStep]"
+    doc: >-
+      project_generation as a stream: one ProjectionStep per position, in order, from 0 to
+      n_prompt_tokens + len(generated) - 2. A step's next_token_id is how a generated token
+      arrives, so the last generated token is the last step's next_token_id. Each step is yielded
+      once its rows and its next token have both landed, so the read-out can be watched as the
+      generation runs.
+    cases:
+      - name: probe_greedy
+        inputs:
+          prompt_token_ids: {prompt: "The capital of France is"}
+          directions:
+            - point: "resid_post.{mid}"
+              vectors: {randn: {shape: [2, "{d_model}"], seed: 23}}
+          max_tokens: 3
         compare: capture
 
   # --- lens ----------------------------------------------------------------------------------

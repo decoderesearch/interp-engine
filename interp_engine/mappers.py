@@ -515,6 +515,19 @@ def tlens_hook_to_point(hook_name: str, model: object | None = None) -> Address:
 #: the residual, no published artifact reads one, and guessing at the rest of a block's norms from
 #: this table is how a wrong tensor would get a right-looking name.
 _PRE_SUBLAYER_NORM_INPUT: dict[str, str] = {"ln1": "resid_pre", "ln2": "resid_mid"}
+
+
+def sae_hook_to_point(hook_name: str, model: object | None = None) -> Address:
+    """The engine point an SAE trained at ``hook_name`` reads, as SAELens names the hook.
+
+    SAELens's ``hook_name`` is a TransformerLens hook string, so this is
+    :func:`tlens_hook_to_point` under the name a caller loading an SAE looks for, and the reason
+    :mod:`interp_engine.probes` never handles the string itself. An ``attn.hook_z`` SAE reads the
+    flattened ``[n_heads * d_head]`` row, which is the engine's ``z``.
+    """
+    return tlens_hook_to_point(hook_name, model)
+
+
 _NORMALIZED_RE = re.compile(rf"^blocks\.(\d+)\.({'|'.join(_PRE_SUBLAYER_NORM_INPUT)})\.hook_normalized$")
 
 

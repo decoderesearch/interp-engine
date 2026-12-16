@@ -606,16 +606,21 @@ def worker_drain_request(worker: object, req_id: str) -> dict[str, tuple]:
     Safe against a concurrent forward for the same reason hook installation is: a
     ``collective_rpc`` runs between forwards in the worker's single-threaded step loop.
     """
+    return {key: encode_tensor_payload(t) for key, t in drain_request_rows(worker, req_id).items()}
+
+
+def drain_request_rows(worker: object, req_id: str) -> dict[str, torch.Tensor]:
+    """:func:`worker_drain_request` before encoding: the rows stay on the worker's device."""
     demux = _get_demux(worker)
     caps = demux.captures.get(req_id)
-    out: dict[str, tuple] = {}
+    out: dict[str, torch.Tensor] = {}
     if not caps:
         return out
     model = _worker_model(worker)
     for key, tensors in caps.items():
         if tensors:
             whole = gather_capture(model, key, torch.cat(tensors, dim=0))
-            out[key] = encode_tensor_payload(scale_capture(model, key, whole))
+            out[key] = scale_capture(model, key, whole)
             tensors.clear()
     return out
 

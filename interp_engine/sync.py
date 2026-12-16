@@ -38,7 +38,7 @@ from interp_engine.protocol import InterpModel
 from interp_engine.sampling import RecommendedSampling, SamplingSettings
 
 if TYPE_CHECKING:
-    from interp_engine.api import DirectionSet, EngineDescription
+    from interp_engine.api import DirectionSet, EngineDescription, ProjectedGeneration, ProjectionStep
     from interp_engine.autograd_support import GradSupport
     from interp_engine.protocol import Point
     from interp_engine.residual_basis import ResidualBasis
@@ -286,6 +286,50 @@ class SyncModel:
                 steering_spec=steering_spec,
             ),
             what="capture_generation_stream()",
+        )
+
+    def project_generation(
+        self,
+        prompt_token_ids: Sequence[int],
+        directions: Sequence[DirectionSet],
+        *,
+        max_tokens: int = 8,
+        temperature: float = 0.0,
+        seed: int | None = None,
+        steering_spec: Any = None,
+    ) -> ProjectedGeneration:
+        return self._runner.run(
+            self._model.project_generation(
+                prompt_token_ids,
+                directions,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                seed=seed,
+                steering_spec=steering_spec,
+            ),
+            what="project_generation()",
+        )
+
+    def project_generation_stream(
+        self,
+        prompt_token_ids: Sequence[int],
+        directions: Sequence[DirectionSet],
+        *,
+        max_tokens: int = 8,
+        temperature: float = 0.0,
+        seed: int | None = None,
+        steering_spec: Any = None,
+    ) -> Iterator[ProjectionStep]:
+        return self._runner.iterate(
+            self._model.project_generation_stream(
+                prompt_token_ids,
+                directions,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                seed=seed,
+                steering_spec=steering_spec,
+            ),
+            what="project_generation_stream()",
         )
 
     def capture_attention(
