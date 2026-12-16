@@ -1574,12 +1574,23 @@ def test_the_stream_rows_are_asked_for_only_where_the_trunk_carries_streams():
     these names: `blocks.N.hook_out` is registered on every bridge and aliased to the plain residual
     almost everywhere, so a gpt2 capture of `resid_streams` would succeed and hand back `resid_post`
     under the stack's name -- against a reference that correctly refuses the point."""
-    from comparison.spec import POINTS, STREAM_POINTS
+    from comparison.spec import LOOP_POINTS, POINTS, STREAM_POINTS
 
     assert STREAM_POINTS, "the flag is what keeps seven rows off 57 checkpoints; an empty set is a typo"
     conventional = points_for_streams(list(POINTS), 1)
-    assert set(conventional) == set(POINTS) - STREAM_POINTS
-    assert set(points_for_streams(list(POINTS), 4)) == set(POINTS)
+    assert set(conventional) == set(POINTS) - STREAM_POINTS - LOOP_POINTS
+    assert set(points_for_streams(list(POINTS), 4)) == set(POINTS) - LOOP_POINTS
+
+
+def test_the_loop_rows_are_asked_for_only_on_a_looped_trunk():
+    """The split attention inputs and loop messages exist on a looped trunk alone, and only this
+    repo's engines can address them."""
+    from comparison.spec import LOOP_POINTS, POINTS, STREAM_POINTS
+
+    assert {"q_in", "k_in", "v_in", "q_message", "k_message", "v_message", "mlp_message"} == LOOP_POINTS
+    assert set(points_for_streams(list(POINTS), 1, looped=True)) == set(POINTS) - STREAM_POINTS
+    for point in LOOP_POINTS:
+        assert POINTS[point]["engines"] == {"eager", "vllm", "vllm-static"}
     # And the engines that claim them are the ones that can address a stream at all: legacy
     # TransformerLens has no DeepSeek-V4 conversion, and nnterp standardizes no stream accessor.
     for point in STREAM_POINTS:

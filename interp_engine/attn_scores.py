@@ -131,7 +131,9 @@ def capture_attn_scores(
         return getattr(attn, "config", None) or model.config
 
     configs: dict[int, object] = {id(_config_of(layer)): _config_of(layer) for layer in wanted}
-    capture_at: dict[int, int] = {}
+    capture_at: dict[int, dict[int, int]] = {}
+    calls_per_forward: dict[int, int] = {}
+    calls_seen: dict[int, int] = {}
     defaults: dict[int, Callable] = {}
     for layer in model.arch.softmax_attention_layers():
         attn = model.arch.attn_module(layer)
@@ -157,12 +159,17 @@ def capture_attn_scores(
             )
         defaults[id(attn)] = family
         if layer in wanted:
-            capture_at[id(attn)] = layer
+            # On a looped trunk one module serves several visits (layer indices), one call per pass,
+            # so the visit is told apart by which of the module's calls in the forward this is.
+            capture_at.setdefault(id(attn), {})[model.arch.slot_for(layer).occurrence] = layer
+        calls_per_forward[id(attn)] = calls_per_forward.get(id(attn), 0) + 1
 
     softcap_quirk = model.arch.quirks.attn_logit_softcapping
 
     def _implementation(module, query, key, value, attention_mask=None, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003
-        layer = capture_at.get(id(module))
+        call = calls_seen.get(id(module), 0)
+        calls_seen[id(module)] = call + 1
+        layer = capture_at.get(id(module), {}).get(call % max(calls_per_forward.get(id(module), 1), 1))
         if layer is not None:
             # `scaling` and `softcap` come from the call the model made where possible: the module
             # knows its own (Gemma-2 passes its softcap through here, and a per-layer scaling is a
@@ -170,7 +177,13 @@ def capture_attn_scores(
             scaling = kwargs.get("scaling")
             if scaling is None:
                 scaling = getattr(module, "scaling", None) or model.arch.head_dim_for_layer(layer) ** -0.5
-            scores = attention_scores(query, key, attention_mask, float(scaling), kwargs.get("softcap", softcap_quirk))
+            # A bias the model adds before the mask (Inkling's hidden-state-conditioned relative
+            # position bias) is part of the logits the softmax reads, so it goes in here too.
+            bias = kwargs.get("position_bias")
+            additive = attention_mask
+            if bias is not None:
+                additive = bias if attention_mask is None else attention_mask + bias
+            scores = attention_scores(query, key, additive, float(scaling), kwargs.get("softcap", softcap_quirk))
             store[layer] = scores.detach().clone() if detach else scores
         default = defaults.get(id(module)) or _family_eager_forward(module)
         if default is None:  # pragma: no cover - every module reachable here was resolved above

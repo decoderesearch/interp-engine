@@ -17,7 +17,9 @@ import torch
 
 from interp_engine import facts
 from interp_engine.address import parse_address
-from interp_engine.points import mhc_coefficient_names, vllm_hookable
+from interp_engine.points import LOOP_MESSAGE_POINTS, mhc_coefficient_names, vllm_hookable
+from interp_engine.vllm_capture.loop import LOOP_TAP_NAMES, LoopVisit, layer_at, loop_model
+from interp_engine.vllm_capture.loop_attn import INNER_TAP_NAMES
 
 # Which side of the module each point is read from, on *vLLM's* tree. Per-backend by nature: this
 # is where the fused engine differs from eager, since vLLM folds the residual add into the norm and
@@ -33,6 +35,9 @@ _INPUT_POINTS = {
     "k_norm_in",
 }
 _OUTPUT_POINTS = {
+    # A looped trunk's split attention inputs and loop messages, each off an identity tap the visit loop
+    # calls (`vllm_capture.loop`), so its output is the tensor.
+    *LOOP_TAP_NAMES,
     "embeddings",
     "final_norm",
     "resid_post",
@@ -280,7 +285,19 @@ def _worker_final_norm(model: torch.nn.Module) -> torch.nn.Module:
 
 
 def _worker_embeddings(model: torch.nn.Module) -> torch.nn.Module:
-    """The token-embedding module (``embed_tokens`` on Llama/Qwen; ``wte`` on GPT2)."""
+    """The module whose output enters the residual as the token embedding.
+
+    ``embed_tokens`` on Llama/Qwen and ``wte`` on GPT2. Where the trunk norms the embedding before the
+    first layer (Inkling 2's ``embed_norm``), it is that norm: HF folds the norm into its embedding
+    module, so the eager hook sees the normed vector, while vLLM keeps the norm as a sibling and
+    applies it in ``embed_input_ids``. Hooking ``embed_tokens`` there returned the raw table row.
+    """
+    for module in _walk_trunk(model):
+        if any(isinstance(getattr(module, name, None), torch.nn.Module) for name in _EMBED_ATTRS):
+            norm = getattr(module, "embed_norm", None)
+            if isinstance(norm, torch.nn.Module):
+                return norm
+            break
     return _first_trunk_submodule(model, _EMBED_ATTRS, "token embedding")
 
 
@@ -350,7 +367,7 @@ def capture_scale(model: torch.nn.Module, name: str, layer: int | None) -> float
     if name == "embeddings":
         return _embedding_normalizer(model)
     attn_scale, mlp_scale = facts.residual_multipliers(
-        _trunk_config(model), _get_layers(model)[layer] if layer is not None else None
+        _trunk_config(model), layer_at(model, layer) if layer is not None else None
     )
     return attn_scale if name == "attn_out_post" else mlp_scale
 
@@ -426,6 +443,22 @@ def _attn_module(layer: torch.nn.Module) -> torch.nn.Module:
     ):
         return mixer
     return _first_submodule(layer, _ATTN_ATTRS, "attention module")
+
+
+def _attn_out_module(layer: torch.nn.Module) -> torch.nn.Module:
+    """The module whose output is the attention sublayer's output, for ``attn_out``.
+
+    The attention module itself, except on a gated-delta-net layer (Qwen3-Next, Qwen3.5/3.6), where
+    it is the mixer's ``out_proj``. From vLLM 0.34 the NVIDIA Qwen3.5 decoder drives the mixer through
+    ``linear_attn.forward_cuda(...)`` rather than ``linear_attn(...)``, so a hook on the mixer never
+    fires; ``out_proj`` is still called as a module, and every path through the mixer returns its
+    output unchanged, so the two are the same tensor on every vLLM.
+    """
+    attn = _attn_module(layer)
+    out_proj = getattr(attn, "out_proj", None)
+    if isinstance(out_proj, torch.nn.Module) and hasattr(attn, "in_proj_ba"):
+        return out_proj
+    return attn
 
 
 def _mlp_module(layer: torch.nn.Module) -> torch.nn.Module:
@@ -849,6 +882,86 @@ def _kv_shared_reason(layer: torch.nn.Module | None, name: str) -> str | None:
     )
 
 
+def _unsliced_fused_value_reason(layer: torch.nn.Module | None, name: str) -> str | None:
+    """Why ``value`` cannot be cut out of this layer's fused qkv projection, or None when it can.
+
+    vLLM's Transformers backend keeps the model's own attention and swaps its linears for vLLM's
+    parallel ones, so a fused projection such as GPT-NeoX's ``query_key_value`` arrives as a plain
+    ``ColumnParallelLinear`` that states no head geometry. :func:`value_span` then reads the whole
+    output as the value: three times too wide, and on GPT-NeoX interleaved per head
+    (``[q_h | k_h | v_h]`` for each head), so no contiguous span would be right either. From vLLM 0.32
+    this covers every family whose native module was removed in favour of that backend, pythia among
+    them. Refused rather than sliced, the same way :func:`value_span` refuses a partly stated geometry.
+    """
+    if name != "value" or layer is None:
+        return None
+    try:
+        attn = _attn_module(layer)
+    except RuntimeError:
+        return None
+    if not type(attn).__module__.startswith("transformers.") or facts.value_norm_attr(attn) is not None:
+        return None
+    fused = next(
+        (getattr(attn, a) for a in _ATTN_QKV_PROJ_ATTRS if isinstance(getattr(attn, a, None), torch.nn.Module)), None
+    )
+    if fused is None or any(getattr(fused, g, None) is not None for g in _QKV_GEOMETRY):
+        return None
+    return (
+        f"{type(attn).__name__} runs on vLLM's Transformers backend, where its fused qkv projection is a "
+        f"{type(fused).__name__} that states no head geometry, so the value columns cannot be located in "
+        "its output (on GPT-NeoX they are interleaved per head). The eager backend serves this point."
+    )
+
+
+#: Points a looped trunk's vLLM runner computes but never passes through a module call.
+_LOOP_UNREACHED = frozenset({"attn_out_post", "mlp_out_post"})
+
+
+def _forms_inner_points(layer: LoopVisit) -> bool:
+    """Whether this visit's attention is vLLM's Inkling one, whose ``_attention`` the loop taps."""
+    attn = getattr(layer.physical, "attn", None)
+    return getattr(getattr(attn, "_attention", None), "_ie_wrapped", False)
+
+
+def _looped_trunk_reason(model: torch.nn.Module, name: str, layer: torch.nn.Module | None) -> str | None:
+    """Why ``name`` cannot be served at this visit of a looped trunk, or None when it can.
+
+    On a looped trunk every layer index is a visit (:mod:`interp_engine.loop`), resolved to a
+    :class:`~interp_engine.vllm_capture.loop.LoopVisit` by :func:`~interp_engine.vllm_capture.loop.layer_at`.
+    Its residual taps carry ``resid_pre`` and ``resid_post``; nothing carries the residual between the
+    attention and the MLP (the model forms it inside one fused kernel), nor the hyper-connection points.
+    A physical layer reaching this on a looped trunk means a caller indexed the layer list directly,
+    which would hook every pass at once, so it is refused rather than served wrong.
+    """
+    if name in LOOP_TAP_NAMES and loop_model(model) is None:
+        return f"{name!r} exists only on a looped trunk (Inkling 2), and this model has no visit loop"
+    if layer is None or loop_model(model) is None:
+        return None
+    if not isinstance(layer, LoopVisit):
+        return (
+            "this model runs its core layers once per loop pass, and this point was resolved on the "
+            "physical layer rather than on one visit of it, so it would read every pass at once"
+        )
+    if name == "resid_mid" or name in LAYER_RETURN_INDEX:
+        return (
+            f"no module boundary carries {name!r} on this looped model: its MLP reads a mix of earlier block "
+            "states rather than one residual after attention. resid_pre, resid_post and the sublayer points are served."
+        )
+    if name in _LOOP_UNREACHED:
+        # Measured on Inkling 2 Mini under vLLM 0.35: the hooked engine never fired these, and the
+        # static one returned zeros (the post points) or a d_model tensor (the router).
+        return (
+            f"no module call carries {name!r} in vLLM's looped runner: the model forms it inside a fused "
+            "kernel, so a hook there never fires. The eager backend serves it."
+        )
+    if name in LOOP_MESSAGE_POINTS and layer.pass_index == 0:
+        return (
+            f"no {name} at visit {layer.visit_index} (layer {layer.layer_index}): a loop message exists only on "
+            "loop passes after the first, where the previous pass sends one"
+        )
+    return None
+
+
 def _has_position_mixer(layer: torch.nn.Module) -> bool:
     """Whether this block mixes positions at all -- attention, a state-space mixer or a short conv.
 
@@ -899,12 +1012,16 @@ def absent_point_reason(model: torch.nn.Module, name: str, layer: torch.nn.Modul
     A module present and skipped by the forward is the fifth -- Gemma-4's key and value norms on
     its KV-shared tail, see :func:`_kv_shared_reason`.
     """
+    if (looped := _looped_trunk_reason(model, name, layer)) is not None:
+        return looped
     if (fused_o := _fused_o_proj_reason(layer, name)) is not None:
         return fused_o
     if (split := _split_feed_forward_reason(layer, name)) is not None:
         return split
     if (shared := _kv_shared_reason(layer, name)) is not None:
         return shared
+    if (unsliced := _unsliced_fused_value_reason(layer, name)) is not None:
+        return unsliced
     if (mhc := _absent_mhc_reason(layer, name)) is not None:
         return mhc
     if (streams := _multi_stream_residual_reason(layer, name)) is not None:
@@ -1022,6 +1139,18 @@ def _resolve_module(layer: torch.nn.Module, name: str) -> torch.nn.Module:
     Answers only "which module would carry this", so callers want :func:`resolve_capture_module`,
     which also refuses the points the architecture does not have at all.
     """
+    if isinstance(layer, LoopVisit):
+        # A visit of a looped trunk: the residual is read off this visit's own taps, everything else
+        # off the physical layer (the caller gates those hooks to this visit).
+        if name == "resid_pre":
+            return layer.resid_in
+        if name == "resid_post":
+            return layer.resid_out
+        if name in LOOP_TAP_NAMES:
+            return layer.loop_taps[name]
+        if name in INNER_TAP_NAMES and _forms_inner_points(layer):
+            return layer.inner_taps[name]
+        return _resolve_module(layer.physical, name)
     if name in ("resid_post", "resid_pre"):
         return layer
     # The MLP's mHC pair are elements of the layer's own return tuple rather than any submodule's
@@ -1037,7 +1166,9 @@ def _resolve_module(layer: torch.nn.Module, name: str) -> torch.nn.Module:
         )
     if name in ("mlp_in", "mlp_out"):
         return _mlp_boundary(layer, name)
-    if name in ("attn_out", "attn_in"):
+    if name == "attn_out":
+        return _attn_out_module(layer)
+    if name == "attn_in":
         return _attn_module(layer)
     if name == "z":
         return _attn_out_proj(layer)
@@ -1059,7 +1190,7 @@ def _resolve_module(layer: torch.nn.Module, name: str) -> torch.nn.Module:
     if name == "mlp_out_post":
         return _post_sublayer_norm(layer, mlp_side=True) or _mlp_boundary(layer, "mlp_out")
     if name == "attn_out_post":
-        return _post_sublayer_norm(layer, mlp_side=False) or _attn_module(layer)
+        return _post_sublayer_norm(layer, mlp_side=False) or _attn_out_module(layer)
     # The residual between the sublayers, at the pre-MLP norm's input. Aliases `mlp_in` where the
     # block has no pre-MLP norm (OLMo-2/3), whose MLP reads the residual directly.
     if name == "resid_mid":

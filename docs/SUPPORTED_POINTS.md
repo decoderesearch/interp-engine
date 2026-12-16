@@ -1,7 +1,7 @@
 # Supported points
 
-The 34 canonical points, and whether each backend can serve one. The eager backend captures every
-point below; the vLLM backend serves 28 of them, 2 of those by recompute rather than by a hook.
+The 41 canonical points, and whether each backend can serve one. The eager backend captures every
+point below; the vLLM backend serves 35 of them, 2 of those by recompute rather than by a hook.
 
 **Every point name below opens that point on the diagram** at [interp-engine.org](https://interp-engine.org),
 on an architecture that actually has it — a router on a sparse family, `attn_out_post` on a sandwich-norm
@@ -43,6 +43,13 @@ nnsight and nnterp.
 | [`attn_stream_mix`][attn_stream_mix]                  | `n_residual_streams`    |  ✅   |  ✅  | the doubly-stochastic matrix that remixes the streams after that write. Capture-only, as `attn_stream_write`; both are overwritten before the layer returns and come off its first kernel call                                            |
 | [`mlp_stream_write`][mlp_stream_write]                | `n_residual_streams`    |  ✅   |  ✅  | the MLP's counterpart, and one of the two mHC points that reach a module boundary at all. Capture-only                                                                                                                                    |
 | [`mlp_stream_mix`][mlp_stream_mix]                    | `n_residual_streams`    |  ✅   |  ✅  | the MLP's mixing matrix, the other one. Exactly column-stochastic and only roughly row-stochastic, which matters if you check it. Capture-only                                                                                            |
+| [`q_in`][q_in]                                       | `d_model`               |  ✅   |  ✅  | what the query projection reads on a looped trunk: the normed mix of earlier block states (plus, from the second loop pass, the gated message). A single-input layer reports the same tensor for all three. Capture-only |
+| [`k_in`][k_in]                                       | `d_model`               |  ✅   |  ✅  | the same for the key projection |
+| [`v_in`][v_in]                                       | `d_model`               |  ✅   |  ✅  | the same for the value projection |
+| [`q_message`][q_message]                             | `d_model`               |  ✅   |  ✅  | the message the previous loop pass sends the query input, before the learned gate blends it in. Loop passes after the first only. Capture-only |
+| [`k_message`][k_message]                             | `d_model`               |  ✅   |  ✅  | the same for the key input |
+| [`v_message`][v_message]                             | `d_model`               |  ✅   |  ✅  | the same for the value input |
+| [`mlp_message`][mlp_message]                         | `d_model`               |  ✅   |  ✅  | the same for the MLP input |
 
 ✅ served · ♻️ served by recompute rather than a hook · ❌ not served
 
@@ -65,7 +72,7 @@ hook sees it, and `router_logits` comes off a replicated gate, so those never ne
 Verified against the eager reference at TP=2 by the validator (`validator/`, `NUM_GPUS=2`) and by
 `tests/test_multigpu.py`.
 
-## The last seven rows need a hyper-connection trunk
+## The seven `*_stream_*` rows and `resid_streams` need a hyper-connection trunk
 
 Their residual is a stack of parallel streams rather than one vector — DeepSeek-V4 and Motif 3 today,
 and any family whose config reports more than one stream, since the rows are gated on that count
@@ -85,6 +92,32 @@ and the wrong tensor. Those measurements, and how the three that are activations
 [ENGINE_HOOK_MAPPINGS.md](ENGINE_HOOK_MAPPINGS.md#all-seven-mhc-points-are-served-on-vllm-by-two-mechanisms-and-neither-is-a-module-hook).
 
 [← back to the interp-engine README](../README.md)
+
+## The last seven rows need a looped trunk
+
+A looped trunk runs a core of its layers several times per forward — Inkling 2 Mini runs layers 6–17
+three times. On such a model every layer index is a **visit**, counted in forward order, so each pass
+of a core layer has its own address: layers 0–5 are visits 0–5, the three passes of layers 6–17 are
+visits 6–17, 18–29 and 30–41, and layers 18–23 are visits 42–47. `model.visit(layer, pass_)` gives the
+index (`visit(10, 1)` is 22). Every layer point is addressed this way; these seven rows exist only here.
+
+`q_in`, `k_in` and `v_in` are what attention's three projections read, because this trunk feeds them
+from separate mixes. `q_message`, `k_message`, `v_message` and `mlp_message` are what the previous
+loop pass sends into the next one, so they exist on visits 18–41 only. All seven are capture-only.
+
+Two of the usual points behave differently here. `resid_mid` is refused on every backend: the MLP
+reads a learned mix of earlier block states, not one residual after attention. And on vLLM the model
+forms the next visit's attention inputs inside the same fused kernel that updates the residual, so
+residual steering goes through that kernel: a `resid_post` steer reruns it with the edit added to the
+block's update, which is the same arithmetic as editing its output. `resid_pre` at a visit is the
+previous visit's `resid_post` and is steered there, except at visit 0 and at the first visit of
+each later pass, where the loop restarts from a saved state and the input is edited directly.
+
+vLLM's attention for this model also runs as fused kernels, so `z`, `value`, `router_logits` and the
+attention pattern are rebuilt from what those kernels read and wrote: `z` is the output before its
+sigmoid gate, `value` comes back out of the KV cache, `router_logits` is the gate's matmul on the MLP
+input, and the pattern is formed from the clipped query, cached keys, relative-position bias and
+per-token sink. All four work per visit on both vLLM engines.
 
 [embeddings]: https://interp-engine.org/?arch=Qwen3ForCausalLM&point=embeddings
 [resid_pre]: https://interp-engine.org/?arch=Qwen3ForCausalLM&point=resid_pre.2
@@ -120,3 +153,10 @@ and the wrong tensor. Those measurements, and how the three that are activations
 [attn_stream_mix]: https://interp-engine.org/?arch=DeepseekV4ForCausalLM&point=attn_stream_mix.2
 [mlp_stream_write]: https://interp-engine.org/?arch=DeepseekV4ForCausalLM&point=mlp_stream_write.2
 [mlp_stream_mix]: https://interp-engine.org/?arch=DeepseekV4ForCausalLM&point=mlp_stream_mix.2
+[q_in]: https://interp-engine.org/?arch=Inkling2LoopForConditionalGeneration&point=q_in.3
+[k_in]: https://interp-engine.org/?arch=Inkling2LoopForConditionalGeneration&point=k_in.3
+[v_in]: https://interp-engine.org/?arch=Inkling2LoopForConditionalGeneration&point=v_in.3
+[q_message]: https://interp-engine.org/?arch=Inkling2LoopForConditionalGeneration&point=q_message.6
+[k_message]: https://interp-engine.org/?arch=Inkling2LoopForConditionalGeneration&point=k_message.6
+[v_message]: https://interp-engine.org/?arch=Inkling2LoopForConditionalGeneration&point=v_message.6
+[mlp_message]: https://interp-engine.org/?arch=Inkling2LoopForConditionalGeneration&point=mlp_message.6

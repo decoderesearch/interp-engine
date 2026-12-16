@@ -63,6 +63,8 @@ from interp_engine.vllm_capture._tree import (
 from interp_engine.vllm_capture.attn import _attn_op_module, _attn_sinks
 from interp_engine.vllm_capture.capture import worker_addresses
 from interp_engine.vllm_capture.graphs import graph_debug, refuse_writes_reason
+from interp_engine.vllm_capture.loop import LOOP_TAP_NAMES, LoopVisit, gate, layer_at, looped_resid_write_reason
+from interp_engine.vllm_capture.loop_attn import LOOP_ATTN_ROLES, loop_attn_payload
 from interp_engine.vllm_capture.mhc import mhc_taps, require_available, require_steerable
 from interp_engine.vllm_capture.steering import _make_steer_modifiers
 
@@ -399,6 +401,30 @@ def _mk_attn_hook(demux: _Demux, site: Address):
     return _pre
 
 
+def _mk_loop_attn_hook(demux: _Demux, site: Address):
+    """The looped counterpart of :func:`_mk_attn_hook`: each request's rows of the pattern's inputs."""
+    layer = site.layer
+    assert layer is not None
+
+    def _pre(_m, args):  # noqa: ANN001
+        if len(args) < 6:
+            return
+        meta = demux.current_meta
+        if meta is None:
+            return
+        req_ids, seq_lens = meta
+        start = 0
+        for i, full_id in enumerate(req_ids):
+            end = start + seq_lens[i]
+            rid = _resolve_rid(demux, full_id)
+            if layer in demux.attn_layers.get(rid, ()):
+                rows = {name: t[start:end].detach().clone() for name, t in zip(LOOP_ATTN_ROLES, args, strict=False)}
+                demux.attn_store.setdefault(rid, {}).setdefault(layer, []).append(rows)
+            start = end
+
+    return _pre
+
+
 # Which combined hook serves each point, split by the side of the module it reads. This is the
 # per-request counterpart of the plain factories the single-request path picks with `_INPUT_POINTS`
 # / `_OUTPUT_POINTS`, and unlike that path it cannot be generic: reconstructing the value differs
@@ -429,6 +455,8 @@ _DEMUX_OUT_HOOKS = {
     "q_norm_out": _mk_out_point_hook,
     "k_norm_out": _mk_out_point_hook,
     "router_logits": _mk_out_point_hook,
+    # A looped trunk's taps (`vllm_capture.loop`): identity modules, so the output is the tensor.
+    **dict.fromkeys(LOOP_TAP_NAMES, _mk_out_point_hook),
     # Trunk-level, so `_install_hook` reaches them by walking the model rather than indexing a
     # layer. The hook itself is the ordinary output one: `final_norm` returns vLLM's fused
     # `(normed, residual)` pair, which `_mk_out_point_hook` already unwraps, and `embeddings`
@@ -459,12 +487,17 @@ def _install_hook(worker: object, demux: _Demux, site: Address):
         # found by walking the trunk instead of by indexing into it. The hook factory still comes
         # from the same table as every other point, so the two cannot drift apart.
         return _resolve_global_module(model, name).register_forward_hook(_DEMUX_OUT_HOOKS[name](demux, site))
-    # ModuleList stubs type elements loosely; these are always nn.Module decoder layers.
-    L = cast(torch.nn.Module, layers[layer])
+    # ModuleList stubs type elements loosely; these are always nn.Module decoder layers. On a looped
+    # trunk `layer` is a visit, and every hook below is gated to it (a no-op elsewhere).
+    L = cast(torch.nn.Module, layer_at(model, layer, layers))
     # The q/k/v the pattern recompute reads, at the attention op itself. Not a canonical point --
     # it is an input to one -- so it has no row in the point table and no `_resolve_module` branch.
     if name == "attn":
-        return _attn_op_module(L).register_forward_pre_hook(_mk_attn_hook(demux, site))
+        if isinstance(L, LoopVisit):
+            # vLLM's looped Inkling has no attention op module: the visit's own tap is called with the
+            # pattern's inputs from inside the fused attention (`vllm_capture.loop_attn`).
+            return L.attn_tap.register_forward_pre_hook(_mk_loop_attn_hook(demux, site))
+        return _attn_op_module(L).register_forward_pre_hook(gate(L, _mk_attn_hook(demux, site)))
     mhc = _DEMUX_MHC_HOOKS.get(name)
     if mhc is not None:
         # Not a module hook: the tap is on the mHC kernel function the layer calls, and the handle it
@@ -477,16 +510,18 @@ def _install_hook(worker: object, demux: _Demux, site: Address):
     derive = fused_qk_norm_derivation(L, name)
     if derive is not None:
         # An output hook whichever table the point's own module would have put it in.
-        return resolve_capture_module(model, L, name).register_forward_hook(_mk_derived_out_hook(demux, site, derive))
+        return resolve_capture_module(model, L, name).register_forward_hook(
+            gate(L, _mk_derived_out_hook(demux, site, derive))
+        )
     pre = _DEMUX_PRE_HOOKS.get(name)
     if pre is not None:
         module = resolve_capture_module(model, L, name)
         if name in _KWARG_INPUT_POINTS:
-            return module.register_forward_pre_hook(pre(demux, site), with_kwargs=True)
-        return module.register_forward_pre_hook(pre(demux, site))
+            return module.register_forward_pre_hook(gate(L, pre(demux, site)), with_kwargs=True)
+        return module.register_forward_pre_hook(gate(L, pre(demux, site)))
     out = _DEMUX_OUT_HOOKS.get(name)
     if out is not None:
-        return resolve_capture_module(model, L, name).register_forward_hook(out(demux, site))
+        return resolve_capture_module(model, L, name).register_forward_hook(gate(L, out(demux, site)))
     raise ValueError(f"Unsupported demux hook point {name!r}")
 
 
@@ -600,7 +635,7 @@ def _refuse_unreachable_resid_mid_steer(worker: object, layer: int) -> None:
     error reaches the caller. A forward hook cannot refuse -- raising there takes the worker down.
     """
     model = _worker_model(worker)
-    module = resolve_capture_module(model, cast(torch.nn.Module, _get_layers(model)[layer]), "resid_mid")
+    module = resolve_capture_module(model, cast(torch.nn.Module, layer_at(model, layer)), "resid_mid")
     if "residual" not in inspect.signature(module.forward).parameters:
         raise ValueError(
             f"cannot steer resid_mid on layer {layer}: {type(module).__name__} takes the residual "
@@ -658,11 +693,14 @@ def _write_site(worker: object, spec: dict) -> Address:
     if reason is not None:
         raise ValueError(reason)
     _refuse_mhc_steer(point)
+    if (why := looped_resid_write_reason(layer_at(_worker_model(worker), layer), point)) is not None:
+        # Refused here too, since a worker that installed the write would see it discarded rather than fail.
+        raise ValueError(f"cannot steer {point} on layer {layer}: {why}")
     if point == "resid_mid":
         _refuse_unreachable_resid_mid_steer(worker, layer)
     # A point recomputed off the qkv projection is a copy the model never reads (see
     # `_mk_derived_out_hook`), so the write is refused where the error reaches the caller.
-    fused = fused_qk_norm_write_reason(cast(torch.nn.Module, _get_layers(_worker_model(worker))[layer]), point)
+    fused = fused_qk_norm_write_reason(cast(torch.nn.Module, layer_at(_worker_model(worker), layer)), point)
     if fused is not None:
         raise ValueError(f"cannot steer {point!r} on layer {layer}: {fused}")
     if point in MHC_KERNEL_POINTS:
@@ -738,10 +776,15 @@ def worker_collect_attn_request(worker: object, req_id: str) -> dict[str, tuple]
     for layer in layers:
         _release_hook(demux, Address("attn", layer))
     _maybe_unregister(demux, req_id)
-    layer_list = _get_layers(_worker_model(worker))
+    model = _worker_model(worker)
+    layer_list = _get_layers(model)
     out: dict[str, tuple] = {}
     for layer, steps in store.items():
         if not steps:
+            continue
+        if isinstance(steps[0], dict):
+            attn = layer_at(model, layer).physical.attn  # pyright: ignore[reportAttributeAccessIssue]
+            out.update(loop_attn_payload(attn, layer, steps[0]))
             continue
         # Each rank holds its own heads of q/k/v; gathered here so rank 0 returns them all.
         q = gather_attn_role(layer_list[layer], "q", torch.cat([s[0] for s in steps], dim=0))

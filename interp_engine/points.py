@@ -394,7 +394,44 @@ HYPER_CONNECTION_POINTS: tuple[PointSpec, ...] = (
     ),
 )
 
-_BY_CONDITIONAL_NAME: dict[str, PointSpec] = {p.name: p for p in HYPER_CONNECTION_POINTS}
+# --- the rows a looped trunk adds ------------------------------------------------------------
+#
+# Inkling 2's trunk (the only looped one so far) feeds attention from separate query, key and value
+# inputs rather than one, and from the second loop pass on it blends a message from the previous pass
+# into each of them and into the MLP's input. Neither tensor exists on another family, so these are
+# conditional rows like the hyper-connection ones above, gated on the model having a loop plan
+# (:mod:`interp_engine.loop`). Addressed by visit, like every layer point on such a model.
+
+#: What the three input rows share.
+_SPLIT_ATTN_INPUT = (
+    "what the attention's {role} projection reads: the normed mix of earlier block states (and, from "
+    "the second loop pass on, the gated message) for that projection alone. A layer with one attention "
+    "input reports the same tensor for all three. Eager reads the attention module's own argument; vLLM "
+    "reads the inputs its visit loop hands the attention. Capture-only: on a single-input layer a write "
+    "to one would reach all three"
+)
+
+#: What the four message rows share.
+_LOOP_MESSAGE = (
+    "the message the previous loop pass sends this visit's {role}: a mix of that pass's block states, "
+    "before the learned gate blends it in. Exists only on loop passes after the first, so it is refused "
+    "at pass 0 and outside the loop core. Capture-only"
+)
+
+LOOP_POINTS: tuple[PointSpec, ...] = (
+    _p("q_in", _L, Width.D_MODEL, _HOOKS, note=_SPLIT_ATTN_INPUT.format(role="query")),
+    _p("k_in", _L, Width.D_MODEL, _HOOKS, note=_SPLIT_ATTN_INPUT.format(role="key")),
+    _p("v_in", _L, Width.D_MODEL, _HOOKS, note=_SPLIT_ATTN_INPUT.format(role="value")),
+    _p("q_message", _L, Width.D_MODEL, _HOOKS, note=_LOOP_MESSAGE.format(role="query input")),
+    _p("k_message", _L, Width.D_MODEL, _HOOKS, note=_LOOP_MESSAGE.format(role="key input")),
+    _p("v_message", _L, Width.D_MODEL, _HOOKS, note=_LOOP_MESSAGE.format(role="value input")),
+    _p("mlp_message", _L, Width.D_MODEL, _HOOKS, note=_LOOP_MESSAGE.format(role="MLP input")),
+)
+
+#: The message rows, which only a loop pass after the first carries.
+LOOP_MESSAGE_POINTS: frozenset[str] = frozenset({"q_message", "k_message", "v_message", "mlp_message"})
+
+_BY_CONDITIONAL_NAME: dict[str, PointSpec] = {p.name: p for p in (*HYPER_CONNECTION_POINTS, *LOOP_POINTS)}
 _shadowed = sorted(set(_BY_CONDITIONAL_NAME) & set(_BY_NAME))
 if _shadowed:  # pragma: no cover - a shadowing row would make a name mean two things
     raise RuntimeError(f"conditional point name(s) shadow a global point: {_shadowed}")
@@ -419,7 +456,12 @@ def hyper_connection_names() -> frozenset[str]:
     For a consumer that has a name in hand and needs to know whether the *model* must have streams
     for it to mean anything, which is a different question from whether the backend can serve it.
     """
-    return frozenset(_BY_CONDITIONAL_NAME)
+    return frozenset(p.name for p in HYPER_CONNECTION_POINTS)
+
+
+def loop_names() -> frozenset[str]:
+    """The conditional rows only a looped trunk carries (see :data:`LOOP_POINTS`)."""
+    return frozenset(p.name for p in LOOP_POINTS)
 
 
 def mhc_coefficient_names() -> frozenset[str]:
@@ -471,6 +513,12 @@ def steer_refusal_reason(name: str) -> str | None:
     depends on the family's block (``resid_mid``), on the kernels (``resid_streams``) and on the wire
     (the trunk-level points), and each of those is refused where it becomes knowable.
     """
+    if name in loop_names():
+        return (
+            f"{name} is capture-only: it is one of a looped trunk's attention inputs or loop messages, which "
+            "on a single-input layer or inside the visit loop's fused mixing has nowhere a write could land "
+            "on that tensor alone. Steer attn_out or mlp_out on the same visit."
+        )
     if name not in mhc_coefficient_names():
         return None
     return (
@@ -483,22 +531,22 @@ def steer_refusal_reason(name: str) -> str | None:
     )
 
 
-def conditional_points(n_streams: int) -> tuple[PointSpec, ...]:
-    """The rows a trunk carrying ``n_streams`` residual streams adds. Empty on a conventional one."""
-    return HYPER_CONNECTION_POINTS if n_streams > 1 else ()
+def conditional_points(n_streams: int, looped: bool = False) -> tuple[PointSpec, ...]:
+    """The rows a trunk adds: ``n_streams`` residual streams, or a visit loop. Empty on a conventional one."""
+    return (HYPER_CONNECTION_POINTS if n_streams > 1 else ()) + (LOOP_POINTS if looped else ())
 
 
-def points_for(n_streams: int = 1) -> tuple[PointSpec, ...]:
+def points_for(n_streams: int = 1, looped: bool = False) -> tuple[PointSpec, ...]:
     """Every point addressable on a model whose trunk carries ``n_streams`` residual streams.
 
     Takes the stream count rather than an architecture name because the name does not answer the
     question -- see the comment above :data:`HYPER_CONNECTION_POINTS`. Callers holding a model should
     prefer ``model.points()``, which reads the count off the model rather than being told it.
     """
-    return POINTS + conditional_points(n_streams)
+    return POINTS + conditional_points(n_streams, looped)
 
 
-def point_spec(name: str, n_streams: int = 1) -> PointSpec | None:
+def point_spec(name: str, n_streams: int = 1, looped: bool = False) -> PointSpec | None:
     """The row for ``name``, or ``None`` for a name the core does not enumerate (a dotted path).
 
     At the default single stream this answers about the global table only. Passing a real count also
@@ -508,13 +556,13 @@ def point_spec(name: str, n_streams: int = 1) -> PointSpec | None:
     found = _BY_NAME.get(name)
     if found is not None:
         return found
-    return next((p for p in conditional_points(n_streams) if p.name == name), None)
+    return next((p for p in conditional_points(n_streams, looped) if p.name == name), None)
 
 
 #: Every row, global and conditional. The derived sets below are membership guards -- the reshape
 #: in `capture`, the vLLM width check -- and a conditional point missing from one of those fails
 #: exactly as silently as a global one would, which is what this module exists to prevent.
-_ALL_POINTS: tuple[PointSpec, ...] = POINTS + HYPER_CONNECTION_POINTS
+_ALL_POINTS: tuple[PointSpec, ...] = POINTS + HYPER_CONNECTION_POINTS + LOOP_POINTS
 
 
 def _names(**match: object) -> frozenset[str]:

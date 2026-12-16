@@ -13,7 +13,7 @@
   <a href="https://join.slack.com/t/opensourcemechanistic/shared_invite/zt-3z9o0hxjl-MDX9pbATO2qESOazNDLpdQ"><img src="https://img.shields.io/badge/Slack-Open%20Source%20Mechanistic%20Interpretability-4A154B?logo=slack&logoColor=white" alt="Join the Slack"></a>
 </p>
 
-`interp-engine` is an interpretability engine that is fast, standardized (34 'points'/addresses across architectures), and easy to use and debug. It powers all of [Neuronpedia](https://neuronpedia.org)'s inference and is checked for accuracy against HF Transformers and other engines.
+`interp-engine` is an interpretability engine that is fast, standardized (41 'points'/addresses across architectures), and easy to use and debug. It powers all of [Neuronpedia](https://neuronpedia.org)'s inference and is checked for accuracy against HF Transformers and other engines.
 
 <p align="center">
   <img src="https://neuronpedia.s3.amazonaws.com/site-assets/ie-benchmark.gif" alt="benchmark between ie and transformers" width="100%">
@@ -60,13 +60,18 @@ cache = capture(model, model.to_tokens("Hello, world"), [point])
 cache[point]  # [batch, pos, ...]
 ```
 
+### Also supported
+
+- **Looped models** (Inkling 2 Mini): each pass through a looped layer gets its own layer index, so `resid_post.20` is layer 8 on its second pass. `model.visit(layer, pass_)` converts. [Details](docs/SUPPORTED_POINTS.md#the-last-seven-rows-need-a-looped-trunk).
+- **LoRA adapters** (vLLM): load with `max_lora_rank=` and pass `lora_path=` to a capture or generation call to read the adapted model.
+
 ### AI Agents
 
 Add "use interp-engine" to your prompt and let your agent figure it out - everything is fully documented in this repo and open source.
 
 ## Supported Points ("Addresses")
 
-`interp-engine` supports 34 standardized points ("Addresses") across architectures: every one of them on the eager backend, 28 of them on vLLM. Check [interp-engine.org](https://interp-engine.org) for the "cheat sheet", or [SUPPORTED_POINTS.md](docs/SUPPORTED_POINTS.md) for a markdown version with the per-backend detail.
+`interp-engine` supports 41 standardized points ("Addresses") across architectures: every one of them on the eager backend, 35 of them on vLLM. Check [interp-engine.org](https://interp-engine.org) for the "cheat sheet", or [SUPPORTED_POINTS.md](docs/SUPPORTED_POINTS.md) for a markdown version with the per-backend detail.
 
 ## Performance / Speed
 
@@ -127,7 +132,6 @@ Never OOM again - `interp-engine` includes gpu-sizer, an intuitive UI which tell
 
 ## Caveats
 
-- **Gemma 4 requires transformers 5.14.1** because 5.15 moved `head_dim` into `per_layer_config` and vLLM's config read dies before a weight loads ([vllm#51744](https://github.com/vllm-project/vllm/issues/51744)).
 - **DeepSeek-V2 on transformers older than 5.15.0** captures a wrong attention temperature — the engine warns at load, and upgrading is the fix ([COMPATIBILITY.md](docs/COMPATIBILITY.md)).
 - **DeepSeek-V4 on the eager backend needs two flags outside Hopper.** Its FP8 paths reach for `kernels-community/deep-gemm`, which declares a `9.0a` build, and with `kernels` >= 0.16.1 the arch refusal escapes transformers' Triton fallback and kills the first forward. Load with `TRANSFORMERS_DISABLE_DEEPGEMM_LINEAR=1` and `experts_implementation="grouped_mm"`, which transformers [already recommends on B200](https://github.com/huggingface/transformers/blob/93c8b7b485963a10800c91f55304db6be211c2bd/src/transformers/integrations/finegrained_fp8.py#L252-L254) for an unrelated DeepGEMM accuracy problem. The engine raises `HubKernelUnsupported` naming both; vLLM is unaffected.
 - **MXFP4 checkpoints (gpt-oss) need `interp-engine[quant]`**, which the `[vllm]` extra does not include; without it transformers dequantizes them to bf16 at roughly 3x the weights, which can turn a model that fits into one that does not.

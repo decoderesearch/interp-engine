@@ -163,6 +163,23 @@ CALIBRATION: dict[str, Calibration] = {
             "0.30 GiB is the whole of that gap."
         ),
     ),
+    "eager_profile_peak_gib": Calibration(
+        value=1.7,
+        unit="GiB",
+        why=(
+            "The profiling run's activation peak on an engine built with enforce_eager=True. From vLLM "
+            "0.34 it is charged INSIDE the budget rather than spilling past it, so it comes out of the KV "
+            "cache's share. Not charged on the graph backends, whose graph pool term already covers it "
+            "with room to spare (their caches build above the prediction)."
+        ),
+        source=(
+            "RTX 5090, vLLM 0.35.0, utilization 0.9, backend='vllm'. Before this term the KV cache came "
+            "out 0.97x (Qwen3-4B), 0.89x (Qwen3-8B) and 0.90x (gpt-oss-20b) of predicted, i.e. 0.64, "
+            "1.31 and 1.35 GiB short, while the overflow past the pool fell from ~1.0 GiB on 0.28 to "
+            "0.2-0.4 GiB. 1.4 still left Qwen3-8B and gpt-oss-20b at 0.995x and 0.983x; 1.7 puts all "
+            "four runs (gpt2 included) between 1.01x and 1.06x: conservative, the side to be wrong on."
+        ),
+    ),
     "frag_fraction": Calibration(
         value=0.04,
         unit="fraction of card",
@@ -2540,9 +2557,15 @@ def estimate(
     else:
         buffers = 0
 
-    graphs = int(_cal("graph_pool_gib") * GIB) if spec.graphs_on else 0
-    if graphs:
+    graphs = int(_cal("graph_pool_gib") * GIB) if spec.graphs_on else int(_cal("eager_profile_peak_gib") * GIB)
+    if spec.graphs_on:
         terms.append(MemoryTerm("graph_pool", graphs, "pool", "CUDA graph capture pool"))
+    else:
+        terms.append(
+            MemoryTerm(
+                "profile_peak", graphs, "pool", "the profiling run's activation peak, charged against vLLM's budget"
+            )
+        )
 
     shards = kv_shards(facts, tp)
     kv_floor = int(

@@ -47,7 +47,8 @@ from interp_engine.chat_formatters import resolve_chat_formatter
 from interp_engine.describe import describe_model
 from interp_engine.directions import project_by_capture
 from interp_engine.facts import factored_projection, text_config
-from interp_engine.points import PointSpec, Scope, known_names, point_spec, points_for
+from interp_engine.loop import visit_index
+from interp_engine.points import LOOP_MESSAGE_POINTS, PointSpec, Scope, known_names, loop_names, point_spec, points_for
 from interp_engine.protocol import (
     REFUSAL_ERRORS,
     Completion,
@@ -494,6 +495,30 @@ def _fp8_quantizer_fails(cfg: Any) -> bool:
     return has_tp_plan and Version("5.11") <= Version(transformers.__version__) < Version("5.17")
 
 
+def _dequantized_on_load(cfg: Any) -> bool:
+    """Whether transformers' own weight conversion for this family dequantizes the checkpoint as it loads.
+
+    A few families ship only a quantized checkpoint that no quantizer reads, and transformers converts
+    their weights to the model dtype in its per-family loading ops instead: Inkling 2's NVFP4 experts
+    (``Inkling2LoopDequantizeExperts``). Asked of the conversion table itself, so a family is accepted
+    exactly when the installed transformers carries such an op for it.
+    """
+    try:
+        from transformers.conversion_mapping import get_checkpoint_conversion_mapping
+    except ImportError:
+        return False
+    types = {getattr(cfg, "model_type", None), getattr(cfg.get_text_config(), "model_type", None)}
+    for model_type in filter(None, types):
+        try:
+            conversions = get_checkpoint_conversion_mapping(model_type) or []
+        except Exception:  # noqa: BLE001 - an unknown type has no conversion
+            continue
+        for conversion in conversions:
+            if any("Dequantize" in type(op).__name__ for op in getattr(conversion, "operations", None) or ()):
+                return True
+    return False
+
+
 def _refuse_unreadable_scheme(hf_model_id: str, *, trust_remote_code: bool) -> None:
     """Refuse a checkpoint whose quantization transformers has no loader for, before a weight loads.
 
@@ -518,6 +543,8 @@ def _refuse_unreadable_scheme(hf_model_id: str, *, trust_remote_code: bool) -> N
             "quantizer fails in update_tp_plan. Use transformers>=5.17, or a vLLM backend."
         )
     if method in AUTO_QUANTIZER_MAPPING or method.startswith("bitsandbytes"):
+        return
+    if _dequantized_on_load(cfg):
         return
     raise ValueError(
         f"{hf_model_id} is quantized with {method!r}, which transformers {transformers.__version__} has no "
@@ -850,6 +877,15 @@ class EagerModel:
         return self.arch.n_layers
 
     @property
+    def loop(self) -> Any:
+        """The visit order of a looped trunk (:class:`interp_engine.loop.LoopPlan`), or None."""
+        return self.arch.loop
+
+    def visit(self, layer: int, pass_: int = 0) -> int:
+        """The layer index that addresses physical ``layer`` on loop pass ``pass_``. See :mod:`interp_engine.loop`."""
+        return visit_index(self.arch.loop, layer, pass_, len(self.arch.decoder_layers))
+
+    @property
     def n_heads(self) -> int:
         return self.arch.n_heads
 
@@ -1049,7 +1085,37 @@ class EagerModel:
         directly -- that one cannot know how many residual streams it is looking at, and so cannot
         mention the seven hyper-connection rows a multi-stream trunk has.
         """
-        return points_for(self.residual_basis.n_streams)
+        return points_for(self.residual_basis.n_streams, looped=self.arch.loop is not None)
+
+    def _resolve_loop_point(self, name: str, layer: int) -> tuple[nn.Module, str]:
+        """The rows only a looped trunk carries: its split attention inputs and its loop messages.
+
+        Read off named arguments (``hooks.input_argument_names``): the attention takes its query, key and
+        value inputs as ``hidden_states``/``key_hidden_states``/``value_hidden_states`` (a single-input
+        layer passes only the first, which is then all three), and each message gate takes the message
+        as ``message``. Which call of the module a visit reads is the capture's business, as for every
+        other point on a looped trunk.
+        """
+        loop = self.arch.loop
+        if loop is None:
+            raise ValueError(
+                f"{name!r} exists only on a looped trunk (Inkling 2), and {self.arch.architecture} has no loop."
+            )
+        block = self.arch.block(layer)
+        if name in LOOP_MESSAGE_POINTS:
+            slot = self.arch.slot_for(layer)
+            gate = getattr(block, f"{name.removesuffix('_message')}_message_gate", None)
+            if not loop.in_core(slot.block) or slot.occurrence == 0 or gate is None:
+                raise ValueError(
+                    f"no {name} at {loop.describe(layer)}: a loop message exists only on loop passes after the "
+                    "first, where the previous pass sends one."
+                )
+            return gate, "input:message"
+        attn = getattr(block, "self_attn", None)
+        if attn is None:
+            raise ValueError(f"{name!r} at layer {layer}: this block has no self_attn to read the input of.")
+        role = {"q_in": "hidden_states", "k_in": "key_hidden_states|hidden_states"}
+        return attn, "input:" + role.get(name, "value_hidden_states|hidden_states")
 
     def _resolve_hyper_connection(self, name: str, layer: int) -> tuple[nn.Module, str]:
         """The mHC points, off the hyper-connection modules a block carries two of.
@@ -1156,7 +1222,7 @@ class EagerModel:
             return self.arch.lm_head, "output"
 
         if layer is None:
-            spec = point_spec(name, self.residual_basis.n_streams)
+            spec = point_spec(name, self.residual_basis.n_streams, looped=self.arch.loop is not None)
             if spec is not None and spec.scope is Scope.LAYER:
                 raise ValueError(
                     f"Canonical point {name!r} is per-layer, so it needs a layer index. Without one "
@@ -1212,6 +1278,16 @@ class EagerModel:
             # sublayers, so the quantity does not exist -- refuse rather than return `resid_pre`,
             # which is what the pre-MLP norm's input *is* there and is wrong by a whole sublayer.
             self.residual_basis.require_sequential(name)
+            if self.arch.loop is not None:
+                # A looped trunk (Inkling 2) keeps a block attention residual: the MLP reads a learned
+                # mix of earlier block states and the running partial, not `resid_pre + attn_out`, so
+                # the pre-MLP norm's input is that mix and no single residual sits between the two
+                # sublayers. Refused to match the vLLM backends, which carry no such tensor either.
+                raise ValueError(
+                    f"{self.arch.architecture} mixes earlier block states into what its MLP reads, so "
+                    "there is no single residual between its attention and MLP. resid_pre, resid_post "
+                    "and the sublayer points are served."
+                )
             if not self.arch.has_position_mixer(layer):
                 # A block with one sublayer has no residual *between* two. Nemotron-H is built this way
                 # -- each layer is an attention, or an MLP, or a Mamba2 mixer -- and there the pre-MLP
@@ -1385,8 +1461,10 @@ class EagerModel:
             )
         if name in _STREAM_POINTS:
             return self._resolve_hyper_connection(name, layer)
+        if name in loop_names():
+            return self._resolve_loop_point(name, layer)
 
-        spec = point_spec(name, self.residual_basis.n_streams)
+        spec = point_spec(name, self.residual_basis.n_streams, looped=self.arch.loop is not None)
         if spec is not None and not spec.module_resolved:
             # Declared, but no module boundary carries it -- the capture path special-cases these.
             raise ValueError(

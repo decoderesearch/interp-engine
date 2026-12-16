@@ -941,3 +941,25 @@ def test_resolvable_attn_answers_per_layer_without_installing_anything():
     assert not model.model.layers[0].self_attn.attn._forward_pre_hooks
     assert "forward" not in model.attention_instances[1].__dict__
     assert getattr(worker, "_np_attn_capture", None) is None
+
+
+def test_a_fused_qkv_with_no_stated_geometry_on_the_transformers_backend_is_refused():
+    """vLLM's Transformers backend keeps the model's own attention (GPT-NeoX's, for pythia from vLLM
+    0.32) and gives its fused projection as a plain linear with no head geometry. Taken whole, the
+    "value" came back three times too wide -- and on GPT-NeoX the q, k and v columns are interleaved
+    per head, so no contiguous slice of it is the value either."""
+    from interp_engine.vllm_capture._tree import _unsliced_fused_value_reason
+
+    hf_attention = type("GPTNeoXAttention", (nn.Module,), {"__module__": "transformers.models.gpt_neox"})
+    attn = hf_attention()
+    attn.query_key_value = nn.Linear(D_MODEL, 3 * D_MODEL)
+    layer = nn.Module()
+    layer.attention = attn
+
+    reason = _unsliced_fused_value_reason(layer, "value")
+    assert reason is not None and "Transformers backend" in reason
+    assert _unsliced_fused_value_reason(layer, "attn_out") is None, "only the value is refused"
+
+    native = nn.Module()
+    native.attention = _QKVLinear(D_MODEL, heads=N_HEADS, kv_heads=N_HEADS, head_size=HEAD_DIM)
+    assert _unsliced_fused_value_reason(native, "value") is None, "a vLLM-native layer states its geometry"

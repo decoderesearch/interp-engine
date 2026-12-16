@@ -1250,10 +1250,15 @@ def test_estimate_is_conservative_where_it_was_measured():
 
 
 def test_gpt2_kv_capacity_matches_what_vllm_built():
-    """Measured: vLLM built 1,151,632 tokens on an A40 at utilization 0.9. Predict within 5%."""
+    """Measured: vLLM 0.27 built 1,151,632 tokens on an A40 at utilization 0.9.
+
+    Predicted below that and within 10%. The ``eager_profile_peak_gib`` term charged from vLLM 0.34
+    (whose profile peak lands inside the budget) is sized for the larger models, where the shortfall
+    was largest, so on gpt2 it leaves the prediction ~5% low: conservative, the side to be wrong on.
+    """
     gpt2 = facts(n_layers=12, d_model=768, n_heads=12, n_kv_heads=12, head_dim=64, vocab_size=50257, param_count=124e6)
     est = mem.estimate(gpt2, A40, mem.WorkloadSpec(backend="vllm", dtype="bfloat16", max_model_len=1024))
-    assert est.kv_capacity_tokens == pytest.approx(1_151_632, rel=0.05)
+    assert 0.9 * 1_151_632 <= est.kv_capacity_tokens <= 1_151_632
 
 
 # ------------------------------------------------------------------------ reporting

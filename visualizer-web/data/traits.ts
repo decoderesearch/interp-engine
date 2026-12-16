@@ -224,6 +224,24 @@ export const TRAITS: Trait[] = [
     exampleModels: ["deepseek-ai/DeepSeek-V4"],
     minLayers: 2,
   },
+  {
+    id: "block_attn_residuals",
+    label: "Block residuals",
+    group: "residual",
+    description:
+      "Each sublayer reads a learned, attention-weighted mix of earlier block outputs instead of the running sum, and a full-attention layer forms its query, key and value inputs from separate mixes (q_in, k_in, v_in). The MLP reads such a mix too, so no tensor between the sublayers is resid_mid.",
+    exampleModels: ["thinkingmachines/Inkling-2-Mini"],
+    conflicts: ["parallel_attn_mlp"],
+  },
+  {
+    id: "looped_core",
+    label: "Looped core",
+    group: "residual",
+    description:
+      "The middle of the stack runs more than once on the same weights. interp-engine gives every run its own layer index (a visit), which is how this diagram unrolls it, and from the second pass on each sublayer also reads a message from the pass before.",
+    exampleModels: ["thinkingmachines/Inkling-2-Mini"],
+    minLayers: 3,
+  },
 ];
 
 export const TRAIT_GROUPS: { id: TraitGroup; label: string }[] = [

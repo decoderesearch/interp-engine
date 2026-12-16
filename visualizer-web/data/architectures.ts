@@ -281,7 +281,13 @@ const FAMILIES: Architecture[] = [
     released: "2024-04",
     significance:
       "Phi-3 made the case that curriculum beats scale, training on heavily filtered textbook-grade and synthetic data rather than more of the web. It packed roughly GPT-3.5 ability into 3.8B parameters and made on-device models credible, which shifted a lot of the field's effort from bigger to cleaner.",
-    traits: ["gqa", "gated_mlp", "fused_qkv", "fused_gate_up", "sliding_window"],
+    traits: [
+      "gqa",
+      "gated_mlp",
+      "fused_qkv",
+      "fused_gate_up",
+      "sliding_window",
+    ],
     exampleModels: ["microsoft/Phi-3-mini-4k-instruct"],
     note: "Fuses both of the block's multi-branch projections — qkv_proj on the attention side, gate_up_proj on the MLP side. Neither packing follows from the other: each is read off the family's own forward.",
   },
@@ -346,6 +352,56 @@ const FAMILIES: Architecture[] = [
     ],
     exampleModels: ["deepseek-ai/DeepSeek-V4.1-Flash"],
     note: "Not yet loadable: no released transformers or vLLM supports `deepseek_v41`. Traits here are read from config.json; the diagram cannot yet draw cross-layer KV reuse, sparse top-k attention, or the n-gram memory that writes into the residual.",
+  },
+  {
+    id: "Inkling2LoopForConditionalGeneration",
+    label: "Inkling 2",
+    released: "2026-11",
+    significance:
+      "Inkling 2 runs the middle half of its stack three times over on the same weights, and has every layer read a learned mix of earlier blocks rather than a running residual sum. It buys depth without adding parameters, and it breaks the oldest assumption in interpretability tooling: that one layer index names one activation, when here the same weights produce three in a single forward pass.",
+    traits: [
+      "gqa",
+      "gated_mlp",
+      "sliding_window",
+      "moe",
+      "block_attn_residuals",
+      "looped_core",
+    ],
+    exampleModels: ["thinkingmachines/Inkling-2-Mini"],
+    note: "Drawn unrolled, the way interp-engine addresses it: each run of a core layer is a layer index of its own (a visit), so Inkling 2 Mini's 24 layers are 48 visits. Its residual can be steered on the eager backend only; the vLLM backends steer the sublayer points.",
+  },
+  {
+    id: "DeepseekV2ForCausalLM",
+    label: "DeepSeek V2",
+    released: "2024-05",
+    significance:
+      "DeepSeek V2 introduced multi-head latent attention, which caches one compressed latent per token instead of full keys and values, alongside the fine-grained DeepSeekMoE expert layout. It cut the KV cache by over 90% against DeepSeek's earlier 67B model, and it is the recipe V3 later scaled up.",
+    traits: ["mla", "gated_mlp", "moe", "shared_experts"],
+    exampleModels: ["deepseek-ai/DeepSeek-V2-Lite", "deepseek-ai/DeepSeek-V2"],
+    note: "Where latent attention starts: no per-head value tensor exists until the latent is expanded inside the forward.",
+  },
+  {
+    id: "NemotronHForCausalLM",
+    label: "Nemotron-H",
+    released: "2025-04",
+    significance:
+      "Nemotron-H replaces roughly nine in ten attention layers with Mamba-2 state-space layers, and gives each block a single mixer (Mamba, attention or an MLP) rather than an attention-then-MLP pair. NVIDIA reports up to three times faster inference than transformers of similar accuracy, which leaves only a handful of layers with an attention pattern to read.",
+    traits: ["gqa", "hybrid_linear_attn"],
+    exampleModels: [
+      "nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16",
+      "nvidia/Nemotron-H-8B-Base-8K",
+    ],
+    note: "The diagram draws every block as attention plus an MLP; the real blocks hold one mixer each, and the MLP is a squared ReLU rather than a gated one.",
+  },
+  {
+    id: "Lfm2ForCausalLM",
+    label: "LFM2",
+    released: "2025-07",
+    significance:
+      "LFM2 replaces most of its attention layers with short gated convolutions and keeps a few grouped-query attention layers for long-range lookups, a layout Liquid AI chose for fast inference on phones and laptops. Most of its layers therefore have no attention pattern at all, which is why the validator makes sure an attending layer is in every capture.",
+    traits: ["gqa", "gated_mlp", "qk_norm", "hybrid_linear_attn"],
+    exampleModels: ["LiquidAI/LFM2.5-230M", "LiquidAI/LFM2-8B-A1B"],
+    note: "Its mixers are convolutions rather than linear attention; the engine refuses attention points on them the same way.",
   },
   {
     id: "CohereForCausalLM",

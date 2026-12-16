@@ -26,7 +26,7 @@ import pytest
 import torch
 from harness import assert_logit_lens_self_consistent
 
-from interp_engine import EagerModel, capture
+from interp_engine import EagerModel, capture, facts
 
 pytestmark = [
     pytest.mark.gpu,
@@ -161,7 +161,7 @@ def test_gpt_oss_20b_mxfp4_still_reads_the_router_logits_off_the_block():
     model = _load("openai/gpt-oss-20b")
     layer = model.n_layers // 2
     mlp = model.arch.mlp_module(layer)
-    assert "forward" in vars(mlp), "not the fused path: this test would prove nothing"
+    assert facts.inline_forward_replacement(mlp) is not None, "not the fused path: this test would prove nothing"
     assert model.resolve_point("router_logits", layer) == (mlp, "output:1")
 
     ids = model.tokenizer(PROMPT, return_tensors="pt")["input_ids"].to(model.device)

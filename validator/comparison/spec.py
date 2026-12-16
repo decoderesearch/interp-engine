@@ -305,6 +305,18 @@ _VLLM = {"vllm", "vllm-static"}
 # The engines that address a residual *stream*: this repo's vLLM capture paths, plus TransformerLens 3,
 # whose DeepSeek-V4 bridge hooks each mHC module's three outputs separately.
 _STREAM_ENGINES = {"eager", "vllm", "vllm-static", "tlens_v3"}
+# The last seven rows exist on a looped trunk (Inkling 2) and nowhere else. Its decoder layers do not
+# read one attention input: each full-attention layer mixes earlier block states into separate query,
+# key and value inputs (`q_in`, `k_in`, `v_in`; a sliding layer feeds the same tensor to all three),
+# and on every pass of the looped core after the first, each sublayer blends in a message carried
+# from the previous pass (`q/k/v_message`, `mlp_message`). On vLLM those are locals of the fused
+# loop runner, which interp-engine serves by tapping the attention call and wrapping the message mix
+# (`interp_engine.vllm_capture.loop`), so these cells against eager's plain module inputs are the
+# check on that wrapping. Layers here are visits, not physical layers: the core's twelve layers run
+# three times, so the trunk has 48 addressable layers and `layers_for` samples those. A message row
+# at a visit no earlier pass feeds (the prelude, the first pass, the coda) is refused by both sides.
+# No third-party engine loads the family.
+_LOOP_ENGINES = {"eager", "vllm", "vllm-static"}
 
 POINTS: dict[str, dict] = {
     "resid_post": {"engines": _EAGER | _VLLM | {"sglang"}, "kind": "vector"},
@@ -339,6 +351,13 @@ POINTS: dict[str, dict] = {
     "mlp_stream_collapse": {"engines": _STREAM_ENGINES, "kind": "vector", "streams_only": True},
     "mlp_stream_write": {"engines": _STREAM_ENGINES, "kind": "stream_weights", "streams_only": True},
     "mlp_stream_mix": {"engines": _STREAM_ENGINES, "kind": "stream_mix", "streams_only": True},
+    "q_in": {"engines": _LOOP_ENGINES, "kind": "vector", "loop_only": True},
+    "k_in": {"engines": _LOOP_ENGINES, "kind": "vector", "loop_only": True},
+    "v_in": {"engines": _LOOP_ENGINES, "kind": "vector", "loop_only": True},
+    "q_message": {"engines": _LOOP_ENGINES, "kind": "vector", "loop_only": True},
+    "k_message": {"engines": _LOOP_ENGINES, "kind": "vector", "loop_only": True},
+    "v_message": {"engines": _LOOP_ENGINES, "kind": "vector", "loop_only": True},
+    "mlp_message": {"engines": _LOOP_ENGINES, "kind": "vector", "loop_only": True},
 }
 
 # The points that hang off the trunk rather than off a decoder layer, and so are addressed with no
@@ -349,6 +368,9 @@ GLOBAL_POINTS = frozenset(name for name, meta in POINTS.items() if meta.get("glo
 # The points that only mean something on a trunk carrying several residual streams. Derived the same
 # way, and for the same reason: the flag sits beside the row it describes and the set is read off it.
 STREAM_POINTS = frozenset(name for name, meta in POINTS.items() if meta.get("streams_only"))
+
+# The points that only mean something on a looped trunk, read off the flag the same way.
+LOOP_POINTS = frozenset(name for name, meta in POINTS.items() if meta.get("loop_only"))
 
 # Within one layer, which point each point is computed *from*. The parent is an input to a
 # deterministic function that produces the child, so an engine that disagrees with the reference at
@@ -427,8 +449,9 @@ def descendants(point: str) -> frozenset[str]:
     return frozenset(seen)
 
 
-def points_for_streams(points: Sequence[str], n_streams: int) -> list[str]:
-    """``points``, minus the stream rows when the checkpoint's trunk carries a single residual.
+def points_for_streams(points: Sequence[str], n_streams: int, *, looped: bool = False) -> list[str]:
+    """``points``, minus the stream rows when the checkpoint's trunk carries a single residual, and
+    minus the loop rows unless the trunk loops.
 
     Asked before the capture rather than left to each engine's refusal, because the engines do not
     refuse alike: `eager` and `vllm` both decline `resid_streams` on a conventional trunk, and
@@ -436,9 +459,8 @@ def points_for_streams(points: Sequence[str], n_streams: int) -> list[str]:
     those two would be a red cell about a tensor the model does not have (see the note on
     ``streams_only`` above `POINTS`).
     """
-    if n_streams > 1:
-        return list(points)
-    return [point for point in points if point not in STREAM_POINTS]
+    dropped = (frozenset() if n_streams > 1 else STREAM_POINTS) | (frozenset() if looped else LOOP_POINTS)
+    return [point for point in points if point not in dropped]
 
 
 def layers_for_point(point: str, layers: Sequence[int]) -> list[int | None]:

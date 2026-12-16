@@ -34,6 +34,7 @@ from interp_engine.vllm_capture._tree import (
     _worker_tp_world_size,
     resolve_capture_module,
 )
+from interp_engine.vllm_capture.loop import layer_at
 
 #: Attention payload roles by which head count they carry.
 _ATTN_ROLE_KV = frozenset({"k", "v"})
@@ -138,7 +139,7 @@ def gather_capture(model: torch.nn.Module, key: str, tensor: torch.Tensor) -> to
     spec = point_spec(address.name)
     if spec is not None and spec.width is Width.NEURONS:
         return _all_gather(tensor, -1)
-    counts = _head_counts(_get_layers(model)[address.layer])
+    counts = _head_counts(layer_at(model, address.layer, _get_layers(model)))
     if counts is None:
         return _all_gather(tensor, -1)
     n_heads, n_kv, total_kv, head_dim = counts
@@ -177,7 +178,7 @@ def shard_write_spec(model: torch.nn.Module, site: Address, spec: dict) -> dict:
             f"only additive steering can write {site.name!r} under tensor parallelism "
             f"(tp={tp_size()}): the other ops need the whole activation, and each rank holds a slice"
         )
-    module = resolve_capture_module(model, _get_layers(model)[site.layer], site.name)
+    module = resolve_capture_module(model, layer_at(model, site.layer, _get_layers(model)), site.name)
     local = getattr(module, "input_size_per_partition", None)
     vector = list(spec["vector"])
     if not isinstance(local, int) or local * tp_size() != len(vector):

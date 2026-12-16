@@ -1277,7 +1277,19 @@ def moe_router_owner(layer: Any, mlp: Any) -> tuple[Any, str] | None:
 #: also carries ``@use_kernel_forward_from_hub("MegaBlocksMoeMLP")``, whose return signature is not
 #: verified here. So an unrecognized replacement keeps refusing, which costs a point rather than
 #: returning the wrong tensor under its name.
-INLINE_ROUTING_FORWARDS: dict[str, int] = {"mlp_forward": 1}
+#:
+#: From transformers 5.2x the same loader swaps the whole block for ``Mxfp4GptOssMLP`` instead
+#: (``model.set_submodule(name, Mxfp4GptOssMLP(module.router, ...))``), whose class ``forward`` is the
+#: same routine with the same ``return routed_out, router_logits``. That is a class rather than an
+#: instance attribute, so :func:`inline_forward_replacement` looks for both.
+INLINE_ROUTING_FORWARDS: dict[str, int] = {"mlp_forward": 1, "Mxfp4GptOssMLP.forward": 1}
+
+#: Block classes that a transformers kernel loader substitutes for the model's own MoE block, whose
+#: ``forward`` routes inline. Matched by module and name so that an unknown substitute is not mistaken
+#: for one: a class not listed here is the model's own, and its forward calls its router.
+INLINE_ROUTING_BLOCK_CLASSES: frozenset[tuple[str, str]] = frozenset(
+    {("transformers.integrations.mxfp4", "Mxfp4GptOssMLP")}
+)
 
 
 #: How a family turns router logits into the top-k it routes on, for the families where the decision
@@ -1457,10 +1469,26 @@ def inline_routing_logits_index(mlp: Any) -> int | None:
     ``None`` whenever the block calls its router module (the ordinary case), so the caller resolves
     ``router_logits`` to the router itself and nothing about the common path changes.
     """
-    replacement = vars(mlp).get("forward")
+    replacement = inline_forward_replacement(mlp)
     if replacement is None:
         return None
     return INLINE_ROUTING_FORWARDS.get(getattr(replacement, "__qualname__", ""))
+
+
+def inline_forward_replacement(mlp: Any) -> Any:
+    """The forward a kernel loader put in place of this block's own, or None if it is the model's.
+
+    Either an instance attribute (transformers < 5.2x patches ``module.forward``) or the ``forward``
+    of a substitute class from :data:`INLINE_ROUTING_BLOCK_CLASSES` (transformers 5.2x replaces the
+    module). Both route inline, so the router module is present and never called.
+    """
+    replacement = vars(mlp).get("forward")
+    if replacement is not None:
+        return replacement
+    cls = type(mlp)
+    if (cls.__module__, cls.__name__) in INLINE_ROUTING_BLOCK_CLASSES:
+        return cls.forward
+    return None
 
 
 # Values of ``mlp_layer_types`` (a different field from the attention ``layer_types``, where ``moe``

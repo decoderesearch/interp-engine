@@ -37,7 +37,7 @@ from interp_engine.dispatch import (
 from interp_engine.facts import text_config
 from interp_engine.hooks import HookManager, flat_per_head
 from interp_engine.model import EagerModel
-from interp_engine.points import token_flattened
+from interp_engine.points import LOOP_MESSAGE_POINTS, token_flattened
 from interp_engine.protocol import InterpModel
 from interp_engine.steer import SteerMask, active_steering
 from interp_engine.sync import sync_model
@@ -432,12 +432,36 @@ def _capture_eager(
 
     basis = model.residual_basis
 
-    def make_reader(keys: list[Address]):
+    loop = model.arch.loop
+
+    def occurrence_of(address: Address) -> int | None:
+        """Which call of its module ``address`` reads, on a module that runs once per loop pass.
+
+        None everywhere else, which keeps the one-call-per-forward check below. On a looped trunk a
+        core layer's modules run once per pass, and the visit index says which call is meant.
+        """
+        if loop is None or address.layer is None:
+            return None
+        slot = model.arch.slot_for(address.layer)
+        if not loop.in_core(slot.block):
+            return None
+        # A message gate runs only on the passes after the first, so its first call is pass 1's.
+        return slot.occurrence - 1 if address.name in LOOP_MESSAGE_POINTS else slot.occurrence
+
+    def make_reader(keys: list[Address], occurrence: int | None = None):
         # Every key in one group shares a target *and* its coordinates (see `targets` below), so the
         # stream is a property of the reader rather than of the individual key.
         stream = keys[0].stream
+        calls = [0]
 
         def _reader(tensor: torch.Tensor) -> None:
+            if occurrence is not None:
+                # One reader per (module, pass): count this module's calls in the forward and keep
+                # the one this visit names. The others are other visits' tensors, not repeats.
+                call = calls[0]
+                calls[0] += 1
+                if call != occurrence:
+                    return
             # A module that runs twice in one forward pass used to leave only its second call here,
             # silently: the caller asked for one tensor and got another that looks exactly as
             # plausible. Re-entrant and multi-sublayer trunks make that a live hazard rather than a
@@ -469,14 +493,17 @@ def _capture_eager(
         # fanning one hook out to both keys would store the whole stack under each. Points that
         # genuinely alias (`mlp_out` and `mlp_out_post` off one module) still share their hook,
         # because they share every coordinate.
-        targets: dict[tuple[int, str, tuple[object, ...]], tuple[object, str, list[Address]]] = {}
+        # The occurrence is a coordinate too: on a looped trunk two visits of one layer resolve to the
+        # same module and side, and are told apart only by which of its calls in the forward they read.
+        targets: dict[tuple[int, str, tuple[object, ...]], tuple[object, str, list[Address], int | None]] = {}
         for address in hookable:
             module, point = model.resolve_point(address.name, address.layer, stream=address.stream)
-            key = (id(module), point, (address.stream,))
-            _, _, keys = targets.setdefault(key, (module, point, []))
+            occurrence = occurrence_of(address)
+            key = (id(module), point, (address.stream, occurrence))
+            _, _, keys, _ = targets.setdefault(key, (module, point, [], occurrence))
             keys.append(address)
-        for module, point, keys in targets.values():
-            hm.read(module, make_reader(keys), point=point)  # pyright: ignore[reportArgumentType]
+        for module, point, keys, occurrence in targets.values():
+            hm.read(module, make_reader(keys, occurrence), point=point)  # pyright: ignore[reportArgumentType]
 
         forward_ctx = torch.no_grad() if detach else torch.enable_grad()
         # Left out rather than passed as `None`, so a forward with no such argument never sees it.
@@ -558,7 +585,9 @@ def _capture_eager(
             # here made the reference three times too wide on gpt2, GPT-NeoX and Falcon -- and the
             # engine every other one is scored against was the one disagreeing.
             raw = split_fused_qkv(model, raw)["v"]
-        flat, _ = flat_per_head(raw, heads=model.arch.kv_heads_for_layer(layer))
+        heads = model.arch.kv_heads_for_layer(layer)
+        # Some families norm the value after the head transpose (Inkling 2), so it arrives head-major.
+        flat, _ = flat_per_head(_to_token_major(raw, seq, heads), heads=heads)
         cache.tensors[key] = flat
 
     if wants_attn:

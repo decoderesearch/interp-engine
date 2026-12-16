@@ -50,6 +50,7 @@ from interp_engine.vllm_capture._tree import (
     resolve_capture_module,
     scale_capture,
 )
+from interp_engine.vllm_capture.loop import current_visit, layer_at, looped_resid_write_reason, visit_of
 from interp_engine.vllm_capture.static_program import StaticWriteProgram
 
 #: Post-RoPE q/k/v at ``self_attn.attn``. Not a public capture point; ``capture_attention``
@@ -720,6 +721,8 @@ class _Site:
     #: that writes ``delta`` owns this flag -- :func:`worker_set_static_delta` and
     #: :func:`worker_clear_static_delta` are the two that do.
     delta_set: bool = False
+    #: On a looped trunk, the visit this site belongs to (its module runs on every pass); else None.
+    visit: int | None = None
 
     def __post_init__(self) -> None:
         if not self.shape:
@@ -1014,7 +1017,7 @@ def _drop_absent_sites(
     for kind, group in (("read", reads), ("write", writes)):
         for address in group:
             try:
-                layer = layers[_layer_index(address)]
+                layer = layer_at(model, _layer_index(address), layers)
             except (IndexError, ValueError) as exc:
                 dropped.append(f"{format_address(address)} ({type(exc).__name__}: {exc})")
                 continue
@@ -1064,7 +1067,9 @@ def worker_install_static(worker: object) -> None:
 
     for address, kind in (*((a, "read") for a in reads), *((a, "write") for a in writes)):
         index = _layer_index(address)
-        layer = layers[index]
+        layer = layer_at(model, index, layers)
+        if kind == "write" and (why := looped_resid_write_reason(layer, address.name)) is not None:
+            raise ValueError(f"cannot static-write {format_address(address)}: {why}")
         if address.name == ATTN_STATIC_POINT:
             if kind == "write":
                 raise ValueError(f"cannot static-write {address}: attn taps are capture-only")
@@ -1106,7 +1111,11 @@ def worker_install_static(worker: object) -> None:
             # QK-norm keeps its per-head shape from `_buffer_shape`; the override below is a flat
             # width, which is the wrong rank for it. `value` keeps its width for the same reason:
             # `_activation_width` would answer `d_model` for the fused projection.
-            if (
+            tap_width = getattr(module, "_ie_width", None) if module is not None else None
+            if isinstance(tap_width, int):
+                # A looped visit's inner tap (`vllm_capture.loop_attn`), sized for its own layer.
+                shape = (max_n, tap_width)
+            elif (
                 module is not None
                 and address.name not in LAYER_RETURN_INDEX
                 and address.name not in MHC_KERNEL_POINTS
@@ -1125,6 +1134,8 @@ def worker_install_static(worker: object) -> None:
                 need_delta=kind == "write",
             )
             site.derive = fused_qk_norm_derivation(layer, address.name)
+            # On a looped trunk, the visit this site reads: its module also runs on the other passes.
+            site.visit = visit_of(layer)
             sites[key] = site
         # Cross-seeding: a point asked for as both a read and a write is one site with both
         # buffers. Both come off `site.shape`, which is the shape `_alloc_site` was given --
@@ -1365,7 +1376,20 @@ def _wrap_module(
     pre_ids = {id(s) for s, _ in pre}
     post = [(s, k) for s, k in actions if id(s) not in pre_ids]
 
+    looped = any(s.visit is not None for s, _ in actions)
+    all_pre, all_post = pre, post
+    if any(k == "write" for _, k in actions):
+        # Read by the looped trunk's residual taps (`vllm_capture.loop._may_write`), which write in place.
+        module._ie_static_writes = True  # pyright: ignore[reportArgumentType]
+
     def wrapped(*args, **kwargs):  # noqa: ANN001
+        pre, post = all_pre, all_post
+        if looped:
+            # One module, several visits of a looped trunk: act only for the visit running now. Decided
+            # while the forward runs (or is being recorded), so a graph replays the right visit's copy.
+            visit = current_visit()
+            pre = [(s, k) for s, k in all_pre if s.visit is None or s.visit == visit]
+            post = [(s, k) for s, k in all_post if s.visit is None or s.visit == visit]
         cap = _breakable_capture()
         if cap is not None and not cap._capturing:
             # A capture object exists but is not recording, so the tap runs inline exactly as it
@@ -2169,7 +2193,7 @@ def _harvest_rows(
         if address.name in ATTN_STATIC_ROLES and address.layer is not None:
             attn_layers.add(int(address.layer))
             layers = _get_layers(model) if layers is None else layers
-            tensor = gather_attn_role(layers[int(address.layer)], address.name, tensor)
+            tensor = gather_attn_role(layer_at(model, int(address.layer), layers), address.name, tensor)
         else:
             tensor = gather_capture(model, key, tensor)
         out[key] = scale_capture(model, key, tensor)

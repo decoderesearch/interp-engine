@@ -277,7 +277,6 @@ function Visualizer({
                   state={state}
                   graph={state.graph}
                   traits={state.traits}
-                  totalLayers={state.dims.layers}
                   hfId={current?.exampleModels[0]}
                   pane={0}
                   lead
@@ -311,7 +310,6 @@ function Visualizer({
                       state={state}
                       graph={state.compareGraph}
                       traits={state.compareTraits}
-                      totalLayers={state.dims.layers}
                       hfId={compare?.exampleModels[0]}
                       pane={1}
                       diff={state.diff}

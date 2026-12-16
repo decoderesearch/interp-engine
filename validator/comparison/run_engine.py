@@ -69,7 +69,23 @@ def _points_for(engine: str, hf_id: str = "") -> list[str]:
     TransformerLens, which registers `hook_out` on every bridge. See `spec.points_for_streams`.
     """
     claimed = [p for p, meta in POINTS.items() if engine in meta["engines"]]
-    return points_for_streams(claimed, _residual_streams(hf_id)) if hf_id else claimed
+    if not hf_id:
+        return claimed
+    return points_for_streams(claimed, _residual_streams(hf_id), looped=_looped(hf_id))
+
+
+def _looped(hf_id: str) -> bool:
+    """Whether this checkpoint's trunk runs part of its stack more than once (Inkling 2).
+
+    Config-only, like :func:`_residual_streams`; an unreadable config is an ordinary trunk.
+    """
+    try:
+        from interp_engine.loop import loop_plan
+        from transformers import AutoConfig
+
+        return loop_plan(AutoConfig.from_pretrained(hf_id, trust_remote_code=True)) is not None
+    except Exception:  # noqa: BLE001 - a config we cannot read is an ordinary trunk
+        return False
 
 
 def _residual_streams(hf_id: str) -> int:

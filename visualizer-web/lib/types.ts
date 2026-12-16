@@ -48,6 +48,8 @@ export type TraitId =
   | "dense_mlp_beside_experts"
   | "shared_experts"
   | "multi_residual_streams"
+  | "block_attn_residuals"
+  | "looped_core"
   | "logit_softcapping"
   | "residual_multipliers";
 
@@ -181,7 +183,13 @@ export interface GraphEdge {
 }
 
 export interface LayerBand {
+  /** The layer index interp-engine addresses: on a looped trunk, the visit. */
   index: number;
+  /**
+   * On a looped trunk, the physical layer this visit runs and which pass of the
+   * loop it is (`pass` is null outside the looped core, which runs once).
+   */
+  loop?: { layer: number; pass: number | null };
   kind: LayerKind;
   isMoe: boolean;
   x: number;
