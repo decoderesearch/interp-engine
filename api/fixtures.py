@@ -148,6 +148,7 @@ def _steering_spec(op: Mapping[str, Any], tensors: Mapping[str, torch.Tensor]) -
         "norm_scaled_add": s.NormScaledAddSpec,
         "ablate": s.AblateSpec,
         "swap": s.SwapSpec,
+        "subspace_patch": s.SubspacePatchSpec,
     }
     fields = {
         k: tensors[v["$tensor"]] if isinstance(v, Mapping) else v for k, v in op.items() if k not in ("point", "method")

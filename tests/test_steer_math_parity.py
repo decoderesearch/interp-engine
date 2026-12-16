@@ -27,6 +27,7 @@ from interp_engine.steer import (
     projection_cap_delta,
     steer_delta,
     steering_spec_to_eager_specs,
+    subspace_patch_delta,
     swap_delta,
     unit_vector,
 )
@@ -39,6 +40,7 @@ from interp_engine.steer_specs import (
     ProjectionCapSpec,
     SteeringSpec,
     SteerMethod,
+    SubspacePatchSpec,
     SwapSpec,
     steering_spec_to_worker_specs,
 )
@@ -142,6 +144,90 @@ def test_swap_matches_the_worker_and_moves_the_coefficient() -> None:
         (residual * unit_vector(perpendicular)).sum(-1) + coefficient,
         atol=1e-5,
         rtol=1e-5,
+    )
+
+
+def _coupled_pair(cosine: float = 0.5) -> torch.Tensor:
+    """A ``(2, D_MODEL)`` pair at ``cosine``, of unequal lengths, so neither orthonormal nor normalized."""
+    q, _ = torch.linalg.qr(torch.randn(D_MODEL, 2, generator=torch.Generator().manual_seed(SEED + 4)))
+    a, b = q.T
+    return torch.stack([2.0 * a, 3.0 * (cosine * a + (1 - cosine**2) ** 0.5 * b)])
+
+
+def _coordinates(residual: torch.Tensor, pair: torch.Tensor) -> torch.Tensor:
+    return residual @ torch.linalg.pinv(pair)
+
+
+@pytest.mark.parametrize("coeff", [1.0, 0.5, -2.0, 0.0])
+def test_subspace_patch_matches_the_worker(coeff: float) -> None:
+    residual, pair = _residual(), _coupled_pair()
+    eager = steer_delta(SteerSpec(vector=pair, layer=0, coeff=coeff, method="subspace_patch"), residual, pair)
+    worker = _worker_delta({"op": "subspace_patch", "vector": pair.tolist(), "coeff": coeff}, residual)
+    torch.testing.assert_close(eager, worker)
+    patched = _coordinates(residual + eager, pair)
+    want = coeff * _coordinates(residual, pair).flip(-1)
+    torch.testing.assert_close(patched, want, atol=1e-4, rtol=1e-4, msg="coeff scales the exchanged coordinates")
+
+
+def test_subspace_patch_exchanges_the_oblique_coordinates_of_a_coupled_pair() -> None:
+    """At cosine 0.5 the oblique coordinates differ from the per-direction projections; it is they that swap."""
+    residual, pair = _residual(), _coupled_pair(0.5)
+    before = _coordinates(residual, pair)
+    after = _coordinates(residual + subspace_patch_delta(residual, pair), pair)
+    torch.testing.assert_close(after, before.flip(-1), atol=1e-5, rtol=1e-5)
+    projections = residual @ (pair / pair.norm(dim=-1, keepdim=True)).T
+    assert not torch.allclose(projections, before, atol=1e-2), "the pair is coupled, so the two readings differ"
+
+
+def test_subspace_patch_with_the_transpose_would_land_elsewhere() -> None:
+    """Why the pseudoinverse: the transpose's coordinates, swapped, are not the coordinates that come out."""
+    residual, pair = _residual(), _coupled_pair(0.5)
+    transposed = residual @ pair.T
+    wrong = residual + (transposed.flip(-1) - transposed) @ pair
+    assert not torch.allclose(_coordinates(wrong, pair), _coordinates(residual, pair).flip(-1), atol=1e-2)
+
+
+def test_subspace_patch_leaves_the_orthogonal_complement_alone() -> None:
+    residual, pair = _residual(), _coupled_pair()
+    q, _ = torch.linalg.qr(pair.T)
+    outside = residual - residual @ q @ q.T
+    steered = residual + subspace_patch_delta(residual, pair, coeff=1.7)
+    torch.testing.assert_close(steered - steered @ q @ q.T, outside, atol=1e-5, rtol=1e-5)
+
+
+def test_subspace_patch_applied_twice_is_the_identity() -> None:
+    residual, pair = _residual(), _coupled_pair(0.8)
+    once = residual + subspace_patch_delta(residual, pair)
+    torch.testing.assert_close(once + subspace_patch_delta(once, pair), residual, atol=1e-5, rtol=1e-5)
+
+
+def test_subspace_patch_is_computed_in_fp32_and_returned_in_the_residual_dtype() -> None:
+    residual, pair = _residual().to(torch.bfloat16), _coupled_pair()
+    eager = subspace_patch_delta(residual, pair)
+    worker = _worker_delta({"op": "subspace_patch", "vector": pair.tolist(), "coeff": 1.0}, residual)
+    assert eager.dtype == worker.dtype == torch.bfloat16
+    torch.testing.assert_close(eager, worker)
+
+
+def test_a_stream_confined_subspace_patch_writes_one_stream_with_its_own_coordinates() -> None:
+    stack = torch.randn(4, 3, D_MODEL, generator=torch.Generator().manual_seed(1))
+    spec = {"op": "subspace_patch", "vector": _coupled_pair().tolist(), "coeff": 1.0, "stream": 2}
+    delta = _worker_delta(spec, stack)
+    torch.testing.assert_close(delta[:, 2], subspace_patch_delta(stack[:, 2], _coupled_pair()))
+    torch.testing.assert_close(delta[:, [0, 1]], torch.zeros(4, 2, D_MODEL))
+
+
+def test_the_subspace_patch_converters_keep_the_pair_and_agree() -> None:
+    residual, pair = _residual(), _coupled_pair()
+    spec = SteeringSpec(layers={4: LayerSteeringSpec(operations=[SubspacePatchSpec(vector=pair, coeff=0.75)])})
+    (eager_spec,) = steering_spec_to_eager_specs(spec)
+    (worker_spec,) = steering_spec_to_worker_specs(spec)
+    assert eager_spec.method == worker_spec["op"] == "subspace_patch"
+    assert tuple(eager_spec.vector.shape) == (2, D_MODEL)
+    assert len(worker_spec["vector"]) == 2 and len(worker_spec["vector"][0]) == D_MODEL, "kept as two rows"
+    assert eager_spec.coeff == worker_spec["coeff"] == 0.75
+    torch.testing.assert_close(
+        steer_delta(eager_spec, residual, eager_spec.vector), _worker_delta(worker_spec, residual)
     )
 
 
@@ -551,16 +637,27 @@ def _program_specs() -> list[dict]:
         {"op": "norm_scaled_add", "vector": (vector * 0.05).tolist(), "coeff": -0.5, "max_fraction": 1.0},
         {"op": "ablate", "vector": vector.tolist()},
         {"op": "swap", "vector": vector.tolist(), "target": other.tolist()},
+        {"op": "subspace_patch", "vector": _coupled_pair().tolist(), "coeff": 1.0},
+        {"op": "subspace_patch", "vector": _coupled_pair(0.8).tolist(), "coeff": -0.6},
     ]
 
 
 @pytest.mark.parametrize("spec", _program_specs(), ids=lambda s: str(s["op"]))
 def test_the_static_program_form_matches_the_worker(spec: dict) -> None:
-    from interp_engine.vllm_capture.static_program import apply_ops, compile_op
+    from interp_engine.vllm_capture.static_program import apply_ops, compile_ops
 
     residual = _residual()
     worker = torch.zeros_like(residual) + _worker_delta(spec, residual)
-    torch.testing.assert_close(apply_ops(residual, [compile_op(spec)]), worker)
+    torch.testing.assert_close(apply_ops(residual, compile_ops(spec)), worker, rtol=1e-5, atol=1e-5)
+
+
+def test_compile_op_points_a_two_op_method_at_compile_ops() -> None:
+    from interp_engine.vllm_capture.static_program import compile_op, compile_ops
+
+    spec = {"op": "subspace_patch", "vector": _coupled_pair().tolist(), "coeff": 1.0}
+    assert len(compile_ops(spec)) == 2
+    with pytest.raises(ValueError, match="compile_ops"):
+        compile_op(spec)
 
 
 def test_every_method_has_a_static_program_form() -> None:
@@ -569,23 +666,30 @@ def test_every_method_has_a_static_program_form() -> None:
 
 
 def test_the_static_program_composes_ops_as_the_worker_does() -> None:
-    from interp_engine.vllm_capture.static_program import apply_ops, compile_op
+    from interp_engine.vllm_capture.static_program import apply_ops, compile_ops
     from interp_engine.vllm_capture.steering import _make_steer_modifiers
 
     specs = _program_specs()
     residual = _residual()
     modify = _make_steer_modifiers(specs, residual.device, residual.dtype)
     torch.testing.assert_close(
-        apply_ops(residual, [compile_op(s) for s in specs]), modify(residual), rtol=1e-5, atol=1e-5
+        apply_ops(residual, [op for s in specs for op in compile_ops(s)]), modify(residual), rtol=1e-4, atol=1e-4
     )
 
 
-def test_a_static_program_stream_writes_one_stream_as_the_worker_does() -> None:
-    from interp_engine.vllm_capture.static_program import apply_ops, compile_op
+@pytest.mark.parametrize(
+    "spec",
+    [
+        {"op": "projection_cap", "vector": _vector().tolist(), "min": -0.1, "max": 0.1, "stream": 2},
+        {"op": "subspace_patch", "vector": _coupled_pair().tolist(), "coeff": 0.5, "stream": 2},
+    ],
+    ids=lambda s: str(s["op"]),
+)
+def test_a_static_program_stream_writes_one_stream_as_the_worker_does(spec: dict) -> None:
+    from interp_engine.vllm_capture.static_program import apply_ops, compile_ops
 
     torch.manual_seed(SEED + 3)
     stack = torch.randn(3, 4, D_MODEL)
-    spec = {"op": "projection_cap", "vector": _vector().tolist(), "min": -0.1, "max": 0.1, "stream": 2}
-    got = apply_ops(stack, [compile_op(spec)])
-    torch.testing.assert_close(got, _worker_delta(spec, stack))
+    got = apply_ops(stack, compile_ops(spec))
+    torch.testing.assert_close(got, _worker_delta(spec, stack), rtol=1e-5, atol=1e-5)
     assert got[:, [0, 1, 3]].abs().max() == 0

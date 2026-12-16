@@ -19,6 +19,7 @@ from interp_engine.steer_specs import (
     OrthogonalDecompSpec,
     ProjectionCapSpec,
     SteeringSpec,
+    SubspacePatchSpec,
     SwapSpec,
     steering_spec_to_worker_specs,
     steering_specs,
@@ -179,3 +180,88 @@ def test_plain_adds_at_a_static_site_are_summed_into_one_constant() -> None:
 @pytest.mark.parametrize("extra", [_spec("orthogonal", 1, coeff=0.5), {**_spec("additive", 1, coeff=1.0), "stream": 0}])
 def test_a_static_site_with_any_other_op_or_a_stream_needs_the_modifier(extra: dict) -> None:
     assert _constant_delta([_spec("additive", 0, coeff=1.0), extra], torch.device("cpu"), torch.float32) is None
+
+
+# --- subspace_patch: a (2, d_model) pair, refused the same way on every path ----------------------
+def _pair() -> torch.Tensor:
+    return torch.stack([_v(0), _v(1)])
+
+
+def _every_path(pair):
+    """Each place a pair is first handed to the engine: the spec, the eager spec, the worker, the static program."""
+    from interp_engine.steer import SteerSpec
+    from interp_engine.vllm_capture.static_program import compile_ops
+
+    rows = torch.as_tensor(pair).tolist()
+    return [
+        lambda: SubspacePatchSpec(pair),
+        lambda: SteerSpec(vector=torch.as_tensor(pair), layer=0, method="subspace_patch"),
+        lambda: _make_steer_modifier(
+            {"op": "subspace_patch", "vector": rows, "coeff": 1.0}, torch.device("cpu"), torch.float32
+        ),
+        lambda: compile_ops({"op": "subspace_patch", "vector": rows, "coeff": 1.0}),
+    ]
+
+
+def _parallel() -> torch.Tensor:
+    return torch.stack([_v(0), -2.5 * _v(0)])
+
+
+def _zero_row() -> torch.Tensor:
+    return torch.stack([_v(0), torch.zeros(D)])
+
+
+def _nan() -> torch.Tensor:
+    pair = _pair()
+    pair[1, 3] = float("nan")
+    return pair
+
+
+@pytest.mark.parametrize(
+    ("pair", "match"),
+    [
+        (_v(0), "shape \\(2, d_model\\)"),
+        (torch.stack([_v(0), _v(1), _v(2)]), "shape \\(2, d_model\\)"),
+        (_nan(), "inf or nan"),
+        (_parallel(), "linearly independent"),
+        (_zero_row(), "linearly independent"),
+    ],
+    ids=["one_row", "three_rows", "nan", "parallel", "zero_row"],
+)
+def test_a_subspace_patch_pair_no_backend_can_patch_with_is_refused_alike_everywhere(pair, match: str) -> None:
+    for build in _every_path(pair):
+        with pytest.raises(ValueError, match=match):
+            build()
+
+
+def test_a_subspace_patch_takes_a_coupled_pair_and_keeps_its_two_rows() -> None:
+    pair = torch.stack([_v(0), 0.5 * _v(0) + _v(1)])
+    for build in _every_path(pair):
+        build()
+    (worker,) = steering_spec_to_worker_specs(SteeringSpec.at("resid_post.2", SubspacePatchSpec(pair, coeff=0.5)))
+    assert torch.tensor(worker["vector"]).shape == (2, D)
+    assert worker["coeff"] == 0.5
+
+
+def test_normalize_is_refused_for_a_subspace_patch_rather_than_rescaling_the_pair() -> None:
+    from interp_engine.steer import SteerSpec
+
+    with pytest.raises(ValueError, match="normalize=True has no meaning"):
+        SteerSpec(vector=_pair(), layer=0, method="subspace_patch", normalize=True)
+
+
+def test_the_server_wire_takes_a_subspace_patch_pair_of_the_model_width() -> None:
+    pytest.importorskip("fastapi")
+    from interp_engine.server.schemas import SteeringWire, encode_tensor
+
+    pair = _pair()
+    for vector in (pair.tolist(), encode_tensor(pair)):
+        wire = SteeringWire.model_validate(
+            {"layers": {1: [{"method": "subspace_patch", "vector": vector, "coeff": 0.5}]}}
+        )
+        (op,) = wire.to_spec(D).layers[1].operations
+        assert isinstance(op, SubspacePatchSpec) and op.coeff == 0.5
+        torch.testing.assert_close(torch.as_tensor(op.vector), pair)
+    wire = SteeringWire.model_validate({"layers": {1: [{"method": "subspace_patch", "vector": pair.tolist()}]}})
+    with pytest.raises(ValueError, match=f"must be \\[2, {D + 1}\\]"):
+        wire.to_spec(D + 1)

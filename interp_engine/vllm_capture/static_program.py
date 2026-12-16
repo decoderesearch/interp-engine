@@ -17,9 +17,9 @@ The graph keeps the pointers; the values change between steps. The kernel takes 
 
 Every op has one form, ``delta = coef(x) * w``, with
 ``coef = c0 + c1*|x| + c2*(x.u) + c3*(clamp(x.u, lo, hi) - x.u)``. ``x`` is the residual the op
-reads, and ops at one site compose in order. :func:`compile_op` maps each
-:class:`~interp_engine.steer_specs.SteerMethod` onto it, and :func:`apply_ops` is the kernel's CPU
-twin.
+reads, and ops at one site compose in order. :func:`compile_ops` maps each
+:class:`~interp_engine.steer_specs.SteerMethod` onto it -- one op per method, two for
+``subspace_patch`` -- and :func:`apply_ops` is the kernel's CPU twin.
 """
 
 from __future__ import annotations
@@ -33,7 +33,7 @@ from typing import Any
 import numpy as np
 import torch
 
-from interp_engine.steer_specs import SteerMethod, steer_method
+from interp_engine.steer_specs import SteerMethod, steer_method, subspace_patch_basis
 
 logger = logging.getLogger(__name__)
 
@@ -63,9 +63,37 @@ def _unit(vec: torch.Tensor, eps: float) -> torch.Tensor:
     return vec / vec.norm().clamp_min(eps)
 
 
+def compile_ops(spec: dict) -> list[WriteOp]:
+    """``spec`` as the :class:`WriteOp` list that applies it, in order.
+
+    One op for every method but ``subspace_patch``, whose delta ``Vᵀ M c`` (``c = V⁺x``,
+    ``M = coeff·σ - I``) has rank two and so is not one ``coef(x) * w``. ``M`` is symmetric with
+    eigenvectors ``(1, 1)`` and ``(1, -1)``, which splits it into two rank-one ops:
+    ``(coeff-1)/2 · (c0+c1) · (v0+v1)`` and ``-(coeff+1)/2 · (c0-c1) · (v0-v1)``. They compose in
+    sequence exactly: the second reads ``x·(p0-p1)``, and the first wrote along ``v0+v1``, on which
+    that reading is zero because ``V V⁺ = I``.
+    """
+    if steer_method(spec.get("op", SteerMethod.ADDITIVE)) is not SteerMethod.SUBSPACE_PATCH:
+        return [compile_op(spec)]
+    basis, inverse = subspace_patch_basis(spec["vector"])
+    coeff = float(spec.get("coeff", 1.0))
+    stream = -1 if spec.get("stream") is None else int(spec["stream"])
+    free = (-_INF, _INF)
+    (v0, v1), (p0, p1) = basis, inverse.T
+    return [
+        WriteOp(p0 + p1, 0.5 * (coeff - 1.0) * (v0 + v1), (0.0, 0.0, 1.0, 0.0, *free), stream),
+        WriteOp(p0 - p1, -0.5 * (coeff + 1.0) * (v0 - v1), (0.0, 0.0, 1.0, 0.0, *free), stream),
+    ]
+
+
 def compile_op(spec: dict) -> WriteOp:
-    """``spec`` as one :class:`WriteOp`. Case for case the arithmetic of ``steering._make_steer_modifier``."""
+    """``spec`` as one :class:`WriteOp`. Case for case the arithmetic of ``steering._make_steer_modifier``.
+
+    Every method but ``subspace_patch``, which takes two; :func:`compile_ops` serves them all.
+    """
     op = steer_method(spec.get("op", SteerMethod.ADDITIVE))
+    if op is SteerMethod.SUBSPACE_PATCH:
+        raise ValueError("subspace_patch compiles to two static ops; use compile_ops")
     vec = torch.tensor(spec["vector"], dtype=torch.float32).flatten()
     stream = -1 if spec.get("stream") is None else int(spec["stream"])
     free = (-_INF, _INF)
@@ -269,7 +297,7 @@ class StaticWriteProgram:
             index = self._index.get(id(site))
             if index is None:
                 raise ValueError(f"static writes: {site.address} has no program site")
-            ops = [compile_op(spec) for spec in specs]
+            ops = [op for spec in specs for op in compile_ops(spec)]
             info = self._info[index]
             for op in ops:
                 if op.u.numel() != info.width or op.w.numel() != info.width:

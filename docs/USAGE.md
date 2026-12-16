@@ -412,7 +412,10 @@ if the op uses only the direction or normalizes it.
 Three more ops are the lens's interventions: `NormScaledAddSpec` adds `strength * ‖h‖ * vector`
 (`normalize=True` makes `vector` unit length), capped at `max_fraction * ‖h‖`, so one strength
 means the same fraction of the residual at every layer; `AblateSpec` removes the component along `vector`; `SwapSpec` moves that component onto
-`target`. All six ops are applied by every backend from the same arithmetic — `steer_delta` is one
+`target`. `SubspacePatchSpec` takes a `(2, d_model)` pair of directions and exchanges the residual's
+two coordinates in their span — oblique coordinates `V⁺h`, so the pair need not be orthogonal —
+leaving everything orthogonal to the span alone; `coeff` scales the exchanged coordinates (1 is the
+plain swap). All seven ops are applied by every backend from the same arithmetic — `steer_delta` is one
 function per method, and the vLLM worker computes it too.
 
 The same spec also works as a **context**, which is the form the sync free functions pick up. Every

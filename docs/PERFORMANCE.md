@@ -167,7 +167,7 @@ them:
   taps. Turns Dynamo off (`VLLM_USE_BREAKABLE_CUDAGRAPH=1`), so the win is replay without compile.
   Because breakable `add_eager` keeps the wrap as ordinary PyTorch on the live tensor, the write path
   is not limited to additive — `orthogonal`, `projection_cap` and the lens's
-  `norm_scaled_add`/`ablate`/`swap` ops all ride the same wrap, per-request and with `position_mask`
+  `norm_scaled_add`/`ablate`/`swap` ops and `subspace_patch` all ride the same wrap, per-request and with `position_mask`
   and `generated=False` honoured (`register_static_write`). An op outside that set is refused rather than silently skipped. Auto
   covers the write because the two halves are one decision: a read tap alone serves the lens
   read-out and refuses every steer, ablation and swap derived from it, at an address already tapped.

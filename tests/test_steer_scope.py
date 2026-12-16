@@ -22,6 +22,7 @@ from interp_engine.steer_specs import (
     LayerSteeringSpec,
     NormScaledAddSpec,
     SteeringSpec,
+    SubspacePatchSpec,
     SwapSpec,
 )
 
@@ -41,6 +42,9 @@ def _ops(d_model: int) -> list:
         NormScaledAddSpec(vector=vector / vector.norm(), strength=0.5),
         AblateSpec(vector=vector),
         SwapSpec(vector=vector, target=target),
+        # coeff=-4 rather than the plain swap: at 1 this pair leaves gpt2's greedy completion as it was,
+        # and the generated-row check below only runs when the completion is unchanged.
+        SubspacePatchSpec(vector=torch.stack([vector, target]), coeff=-4.0),
     ]
 
 

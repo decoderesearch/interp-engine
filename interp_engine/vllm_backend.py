@@ -1882,7 +1882,7 @@ class VLLMModel:
         """Allow static writes when hooks run, or when every write site is declared.
 
         Additive ``additive`` and the live-read ops (orthogonal, projection_cap, norm_scaled_add, ablate,
-        swap) all ride the same static wrap. A site miss is a 400, not a silent no-op.
+        swap, subspace_patch) all ride the same static wrap. A site miss is a 400, not a silent no-op.
         """
         if self.hooks_available:
             return

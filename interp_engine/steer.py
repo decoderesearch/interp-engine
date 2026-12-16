@@ -37,9 +37,11 @@ from interp_engine.steer_specs import (
     Steering,
     SteeringSpec,
     SteerMethod,
+    SubspacePatchSpec,
     SwapSpec,
     steer_method,
     steering_specs,
+    subspace_patch_basis,
 )
 from interp_engine.sync import sync_model
 
@@ -209,6 +211,20 @@ def swap_delta(activations: torch.Tensor, vector: torch.Tensor, target: torch.Te
     return coefficient * (target_unit - source_unit)
 
 
+def subspace_patch_delta(activations: torch.Tensor, vector: torch.Tensor, *, coeff: float = 1.0) -> torch.Tensor:
+    """``Vᵀ(coeff·σ(c) - c)`` with ``c = V⁺ h``: what to ADD to exchange ``h``'s two coordinates in the
+    span of ``vector``'s two rows. See :class:`~interp_engine.steer_specs.SubspacePatchSpec`.
+
+    The pseudoinverse and not the transpose: the pair is not orthonormal, and ``Vᵀ`` gives
+    coordinates that land elsewhere while the update still lies in the span -- a silently wrong swap,
+    not a failing one. Computed in fp32 and returned in ``activations``' dtype.
+    """
+    basis, inverse = subspace_patch_basis(vector)
+    basis, inverse = basis.to(activations.device), inverse.to(activations.device)
+    coordinates = activations.to(torch.float32) @ inverse
+    return ((coeff * coordinates.flip(-1) - coordinates) @ basis).to(activations.dtype)
+
+
 #: The steering methods :class:`SteerSpec` accepts, as their spellings. Derived from
 #: :class:`~interp_engine.steer_specs.SteerMethod`, which the worker-side op reads from too, and
 #: kept under this name so callers that listed the methods keep working.
@@ -258,9 +274,21 @@ class SteerSpec:
         # A spec built from a string -- a config file, a wire payload -- is checked here, at
         # construction, rather than at the first forward it reaches. An unknown name lists the members.
         self.method = steer_method(self.method)
+        if self.method is SteerMethod.SUBSPACE_PATCH:
+            # `vector` is the (2, d_model) pair here; refused now, in the words every path uses.
+            subspace_patch_basis(self.vector)
+            if self.normalize:
+                raise ValueError(
+                    "normalize=True has no meaning for method='subspace_patch': scaling the pair as a whole "
+                    "changes nothing, and rescaling its rows separately changes which coordinates are exchanged"
+                )
 
 
 def _prepared_vector(spec: SteerSpec, ref: torch.Tensor) -> torch.Tensor:
+    if spec.method is SteerMethod.SUBSPACE_PATCH:
+        # Kept (2, d_model) and fp32, as the worker holds it: its pseudoinverse is taken in fp32, and a
+        # pair rounded to the model dtype first would patch slightly different coordinates there.
+        return spec.vector.to(device=ref.device, dtype=torch.float32)
     vec = spec.vector.to(device=ref.device, dtype=ref.dtype)
     if not torch.isfinite(vec).all():
         raise ValueError("Steering vector contains inf or nan values")
@@ -293,6 +321,8 @@ def steer_delta(spec: SteerSpec, activations: torch.Tensor, vector: torch.Tensor
             if spec.target is None:
                 raise ValueError("method='swap' needs a target vector to move the component onto")
             return swap_delta(activations, vector, spec.target)
+        case SteerMethod.SUBSPACE_PATCH:
+            return subspace_patch_delta(activations, vector, coeff=spec.coeff)
 
 
 @dataclass(frozen=True)
@@ -649,12 +679,22 @@ def _eager_specs(spec: SteeringSpec, point: str | None) -> list[SteerSpec]:
                         **where,
                     )
                 )
+            elif isinstance(op, SubspacePatchSpec):
+                out.append(
+                    SteerSpec(
+                        vector=_as_tensor(op.vector),
+                        layer=int(layer),
+                        coeff=float(op.coeff),
+                        method=SteerMethod.SUBSPACE_PATCH,
+                        **where,
+                    )
+                )
             else:
                 raise ValueError(f"Unknown steering op {type(op).__name__}")
     return out
 
 
-def _as_tensor(vector: torch.Tensor | list[float]) -> torch.Tensor:
+def _as_tensor(vector: torch.Tensor | list[float] | list[list[float]]) -> torch.Tensor:
     return vector if isinstance(vector, torch.Tensor) else torch.tensor(vector)
 
 
