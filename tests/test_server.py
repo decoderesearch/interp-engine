@@ -330,7 +330,9 @@ def test_project_generate_stream_and_whole_agree_with_the_engine(client, model, 
     assert [s["next_token_id"] for s in steps[len(ids) - 1 :]] == whole["token_ids"]
     values = _decode(whole["values"][0])
     streamed = torch.stack([_decode(s["values"][0]) for s in steps])
-    assert torch.equal(streamed, values)
+    # Eager streams from its cached decode loop and the whole result recaptures without a cache: the
+    # same rows up to float rounding.
+    torch.testing.assert_close(streamed, values, rtol=1e-4, atol=1e-4)
 
     s = DirectionSet(point="resid_post.6", vectors=encoder, bias=bias, nonlinearity="topk", k_active=2)
     expected = asyncio.run(model.project_generation(ids, [s], max_tokens=3))

@@ -68,7 +68,10 @@ files and why they are where they are.
   (`vllm_capture/project.py`), so only `[n, k]` values cross `collective_rpc`. A generation sends
   its sets to the worker once (`register_projection`) and drains values per step; `StepPairer`
   pairs those values with the sampled ids into `project_generation_stream`'s per-position steps.
-  `tests/test_directions.py` holds both halves to the same arithmetic on CPU.
+  Eager's stream pairs the same way from inside `steer.eager_steps`, whose `forward` is a cached-step
+  `capture._capture_eager` (`use_cache=True`); `tests/test_project_generation_eager.py` holds it to
+  the read-after `project_generation`, plain and steered. `tests/test_directions.py` holds both
+  vLLM halves to the same arithmetic on CPU.
 - `probes.py` — builders for `DirectionSet`s: `linear_probe` (with a standardization folded in),
   `sae_encoder` (`b_dec` folded into the bias), `load_sae` for SAELens-format files without SAELens,
   and `from_saelens` / `load_saelens`, which import SAELens lazily — it is never a dependency. Each

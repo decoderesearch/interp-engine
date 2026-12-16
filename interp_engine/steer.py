@@ -11,7 +11,7 @@ Never imports from ``neuronpedia_inference``.
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -890,6 +890,7 @@ def eager_steps(
     stop_at_eos: bool,
     n_logprobs: int,
     seed: int | None,
+    forward: Callable[[dict[str, torch.Tensor], Any], Any] | None = None,
 ) -> Iterator[GenStep]:
     """The in-process sampling loop behind every eager generator.
 
@@ -898,6 +899,10 @@ def eager_steps(
     prompts differ only in how the first forward is entered. One loop rather than one per prompt
     kind, because the KV-cache handling and the EOS rule are what the two must agree on.
     ``sampling`` is already resolved: the caller decided every knob (``model.sampling_settings``).
+
+    ``forward(cur, past)`` replaces the plain ``hf_model(**cur, past_key_values=past, use_cache=True)``
+    call, for a caller that reads activations as it goes (``EagerModel.project_generation_stream``).
+    It must return the HF output, with ``logits`` and ``past_key_values``.
     """
     settings = sampling
     if seed is not None:
@@ -920,7 +925,10 @@ def eager_steps(
     with torch.no_grad():
         for _ in range(max_tokens):
             with forward_from(position):
-                out = model.hf_model(**cur, past_key_values=past, use_cache=True)
+                if forward is None:
+                    out = model.hf_model(**cur, past_key_values=past, use_cache=True)
+                else:
+                    out = forward(cur, past)
             position += next(iter(cur.values())).shape[1]
             past = out.past_key_values
             step_logits = out.logits[0, -1, :]

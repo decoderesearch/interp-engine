@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from interp_engine.steer import GenStep
 
 MANIFEST_VERSION = 1
-MANIFEST_DIGEST = "a3150452ce361c00"
+MANIFEST_DIGEST = "eb9dbf702e4a7d65"
 
 __all__ = [
     "DirectionSet",
@@ -269,9 +269,9 @@ class EngineAPI(Protocol):
     ) -> AsyncIterator[ProjectionStep]:
         """project_generation as a stream: one ProjectionStep per position, in order, from 0 to
         n_prompt_tokens + len(generated) - 2. A step's next_token_id is how a generated token
-        arrives, so the last generated token is the last step's next_token_id. A backend that
-        projects during the generation yields each step once its rows and its next token have
-        both landed; one that projects afterwards yields them all at the end.
+        arrives, so the last generated token is the last step's next_token_id. Each step is
+        yielded once its rows and its next token have both landed, so the read-out can be watched
+        as the generation runs.
         """
         ...
 

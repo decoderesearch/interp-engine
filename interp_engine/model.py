@@ -45,7 +45,13 @@ from interp_engine.arch import ArchSpec, resolve_arch
 from interp_engine.autograd_support import GradSupport, eager_grad_support
 from interp_engine.chat_formatters import resolve_chat_formatter
 from interp_engine.describe import describe_model
-from interp_engine.directions import project_by_capture, project_generation_by_capture, steps_of
+from interp_engine.directions import (
+    StepPairer,
+    apply_set,
+    check_directions,
+    project_by_capture,
+    project_generation_by_capture,
+)
 from interp_engine.facts import factored_projection, text_config
 from interp_engine.loop import visit_index
 from interp_engine.points import LOOP_MESSAGE_POINTS, PointSpec, Scope, known_names, loop_names, point_spec, points_for
@@ -1647,17 +1653,60 @@ class EagerModel:
         seed: int | None = None,
         steering_spec: Any = None,
     ) -> AsyncIterator[ProjectionStep]:
-        """Every step at the end: eager captures after the loop (see :meth:`capture_generation`)."""
-        generated = await self.project_generation(
-            prompt_token_ids,
-            directions,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            seed=seed,
-            steering_spec=steering_spec,
-        )
-        for step in steps_of(prompt_token_ids, generated):
-            yield step
+        """One step per position as the generation runs, projected inside the cached decode loop.
+
+        Each forward of the loop reads every set's point for its new rows (the whole prompt on the
+        prefill, one row after), projects them on the model's device and pairs them with the ids. So
+        the full activations are never held, and position ``p`` goes out as soon as token ``p + 1``
+        is sampled. It reads what :meth:`project_generation` reads after the loop: the same sampling
+        and the same steering context, and a causal model's row does not depend on later tokens.
+        """
+        from dataclasses import replace
+
+        from interp_engine.capture import _capture_eager
+        from interp_engine.steer import eager_steps
+
+        addresses = check_directions(directions)
+        points = list(dict.fromkeys(addresses))
+        prompt_ids = [int(t) for t in prompt_token_ids]
+        # On the device once, rather than every step: an SAE encoder is tens of MB.
+        on_device = [
+            replace(
+                s,
+                vectors=s.vectors.to(self.device),
+                bias=None if s.bias is None else s.bias.to(self.device),
+                threshold=None if s.threshold is None else s.threshold.to(self.device),
+            )
+            for s in directions
+        ]
+        rows: dict[Address, torch.Tensor] = {}
+
+        def forward(cur: dict[str, torch.Tensor], past: Any) -> Any:
+            cache = _capture_eager(self, cur["input_ids"], points, use_cache=True, past_key_values=past)
+            rows.clear()
+            rows.update({a: cache.tensors[a][0] for a in points})
+            return cache.output
+
+        pairer = StepPairer(prompt_ids, len(directions))
+        generated: list[int] = []
+        settings = self.sampling_settings(temperature=temperature)
+        with self._maybe_steer(steering_spec, torch.tensor([prompt_ids])):
+            for step in eager_steps(
+                self,
+                {"input_ids": torch.tensor([prompt_ids], device=self.device)},
+                max_tokens=max_tokens,
+                sampling=settings,
+                stop_at_eos=True,
+                n_logprobs=0,
+                seed=seed,
+                forward=forward,
+            ):
+                generated.append(step.token_id)
+                pairs = zip(addresses, on_device, strict=True)
+                values = {i: apply_set(rows[a], s).cpu() for i, (a, s) in enumerate(pairs)}
+                for out in pairer.add(values, generated):
+                    yield out
+        pairer.check_complete()
 
     async def capture_attention(self, prompt_token_ids: Any, layers: Any) -> dict[int, dict[str, torch.Tensor]]:
         """Attention scores, probs and per-head values. See

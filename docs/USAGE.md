@@ -386,7 +386,8 @@ print(model.to_string(got.token_ids), got.values[0][:, 0])
 token at that position, `next_token_id` the one after it — which is how each generated token arrives —
 `is_generated`, and per set a `[k]` tensor. On vLLM the sets are sent to the worker once and each step
 is yielded as soon as its rows and its next token have both landed, so a probe can be watched token
-by token; eager yields every step at the end.
+by token. Eager does the same inside its own decode loop: each forward reads the sets' points for its
+new rows and projects them there, so it never holds the full activations either.
 
 ```python
 async for step in model.project_generation_stream(token_ids, [probe], max_tokens=32):

@@ -466,8 +466,8 @@ class InterpModel(Protocol):
 
         Each :class:`~interp_engine.api.ProjectionStep` carries the token at its position, the
         token after it -- which is how each generated token arrives -- and each set's ``[k]``
-        values. vLLM yields a step once its rows and its next token have landed; eager yields every
-        step at the end, as its :meth:`capture_generation_stream` does.
+        values. Each backend yields a step once its rows and its next token have landed: vLLM
+        drains them from its worker, eager projects inside its own cached decode loop.
         """
         ...
 
