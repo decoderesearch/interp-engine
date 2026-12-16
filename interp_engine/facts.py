@@ -159,6 +159,7 @@ def mixer_role(module: Any) -> str:
 # ``getattr`` is case-sensitive, so each spelling has to be listed.
 ATTN_OUT_PROJ_ATTRS: tuple[str, ...] = ("o_proj", "c_proj", "out_proj", "dense", "Wo", "wo")
 ATTN_Q_PROJ_ATTRS: tuple[str, ...] = ("q_proj", "query", "Wq")
+ATTN_K_PROJ_ATTRS: tuple[str, ...] = ("k_proj", "key", "Wk")
 ATTN_V_PROJ_ATTRS: tuple[str, ...] = ("v_proj", "value", "Wv")
 
 # The fused qkv projection, for families that pack q/k/v into one matrix. NOTE that finding one

@@ -31,12 +31,17 @@ has any sandwich-norm awareness. Our ``mlp_out`` matches it exactly.
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
 # Imported by name, not as a module: `points` is a common local variable here and in the backends,
 # so a module alias would be shadowed by an argument sooner or later -- as one was, before a test
 # caught it.
 from interp_engine.address import Address
 from interp_engine.points import hyper_connection_names, known_names
+
+if TYPE_CHECKING:
+    import torch
 
 _TLENS_BLOCK_LEVEL_NOTE = (
     "TransformerLens' block-level `hook_mlp_out`/`hook_attn_out` are the residual contributions "
@@ -130,6 +135,23 @@ _TLENS_STABLE: dict[str, str] = {
     "mlp_hc.hook_comb": "mlp_stream_mix",
     "mlp_hc.hook_out": "mlp_stream_collapse",
 }
+
+# The query and key projections, pre-RoPE, which TransformerLens fires as `hook_q`/`hook_k` BEFORE any
+# QK-norm runs (both `HookedTransformer`, whose attention applies `q_norm` to the hooked tensor, and
+# TransformerLens 3's bridge, which hooks the projection's output). Model-aware, on a third axis:
+#
+# * on a family with a QK-norm the tensor is that norm's INPUT -- `q_norm_in`/`k_norm_in`, a
+#   canonical point both backends serve. Not `*_norm_out`, which is a whole normalization later, and
+#   on Qwen3.5/Qwen3-Next the norm's input is the query half of a double-width `q_proj`, which is the
+#   tensor TL means where the raw projection output is not;
+# * on a family without one, no canonical point holds it, and it is the projection module's output,
+#   reachable by dotted path on the eager backend;
+# * on a fused-qkv family (gpt2, GPT-NeoX, phi-3) no module outputs the query alone.
+#
+# So unlike `hook_mlp_out` there is no reading that is right "almost everywhere", and without a model
+# the name is refused rather than guessed. Key side: TL fires `hook_k` before any GQA repeat, so it is
+# `n_kv_heads` wide -- what `k_proj` and `k_norm_in` are too.
+_TLENS_QK: dict[str, str] = {"attn.hook_q": "q", "hook_q": "q", "attn.hook_k": "k", "hook_k": "k"}
 
 # Block-level hooks: the residual contribution, hence post-norm where one exists.
 _TLENS_CONTRIBUTION: dict[str, tuple[str, str]] = {
@@ -393,6 +415,14 @@ def tlens_hook_to_point(hook_name: str, model: object | None = None) -> Address:
     entering block ``i`` is block ``i-1``'s ``resid_streams``, and resolving it under index ``i``
     would name a real tensor one layer off.
 
+    ``model`` also decides ``attn.hook_q``/``attn.hook_k`` (and the bare ``hook_q``/``hook_k``), and
+    is *required* for them. TransformerLens fires both on the projection's output, before any QK-norm
+    and before RoPE. On a QK-norm family that is ``q_norm_in``/``k_norm_in``; on a family without one
+    it is the ``q_proj``/``k_proj`` module's output, returned as a dotted-path address (which needs
+    the loaded ``EagerModel``, and is eager-only); on a fused-qkv family it is refused, with the
+    recipe. See :data:`_TLENS_QK`. The shape differs from TransformerLens' ``[batch, pos, head,
+    d_head]`` wherever ours is flattened; :func:`tlens_read` splits heads when one is wanted.
+
     The two mHC hooks that carry a stream stack *in* are refused rather than mapped, with the reason:
     ``attn_hc.hook_in`` is the previous block's ``resid_streams`` and ``mlp_hc.hook_in`` is the
     mid-block stack, which is ``resid_mid`` in stream form and not ``resid_streams`` despite sharing
@@ -453,6 +483,8 @@ def tlens_hook_to_point(hook_name: str, model: object | None = None) -> Address:
     if suffix in _TLENS_STREAM_DEPENDENT:
         single, stacked = _TLENS_STREAM_DEPENDENT[suffix]
         return Address(stacked if model is not None and has_hyper_connections(model) else single, layer)
+    if suffix in _TLENS_QK:
+        return _tlens_qk_address(hook_name, _TLENS_QK[suffix], layer, model)
     if suffix == _TLENS_BLOCK_INPUT:
         if model is not None and has_hyper_connections(model):
             raise UnmappedHook(
@@ -474,7 +506,7 @@ def tlens_hook_to_point(hook_name: str, model: object | None = None) -> Address:
             f"and `capture.pre_gain_normalized` for the arithmetic."
         )
 
-    known = sorted({*_TLENS_STABLE, *_TLENS_CONTRIBUTION, *_TLENS_STREAM_DEPENDENT, _TLENS_BLOCK_INPUT})
+    known = sorted({*_TLENS_STABLE, *_TLENS_CONTRIBUTION, *_TLENS_STREAM_DEPENDENT, *_TLENS_QK, _TLENS_BLOCK_INPUT})
     raise UnmappedHook(f"TransformerLens hook {hook_name!r} has no canonical point (known: {', '.join(known)})")
 
 
@@ -511,6 +543,294 @@ def tlens_normalized_hook(hook_name: str) -> Address | None:
     if match is None:
         return None
     return Address(_PRE_SUBLAYER_NORM_INPUT[match.group(2)], int(match.group(1)))
+
+
+def _qk_norm_shape(model: object) -> tuple[bool, object]:
+    """``(found, shape)`` for the ``qk_norm`` quirk, over the shapes :func:`has_sandwich_norms` takes.
+
+    Separate from that function's loop because here ``None`` is an *answer* -- no QK-norm -- rather
+    than a missing attribute, so presence is tested with ``hasattr`` and not by the value.
+    """
+    for path in (("arch", "quirks"), ("quirks",), ()):
+        current: Any = model
+        for attribute in path:
+            current = getattr(current, attribute, None)
+        if current is not None and hasattr(current, "qk_norm"):
+            return True, current.qk_norm
+    return False, None
+
+
+def _module_path(root: Any, module: object) -> str | None:
+    """The dotted name ``module`` is registered under in ``root``, or None."""
+    return next((name for name, candidate in root.named_modules() if candidate is module), None)
+
+
+def _tlens_qk_address(hook_name: str, which: str, layer: int, model: object | None) -> Address:
+    """Resolve ``hook_q``/``hook_k``. See :data:`_TLENS_QK` for the three cases and why."""
+    role = "query" if which == "q" else "key"
+    if model is None:
+        raise UnmappedHook(
+            f"TransformerLens hook {hook_name!r} is the {role} projection's output, before QK-norm and RoPE, "
+            f"and which point that is depends on the model: `{which}_norm_in` on a family with a QK-norm, "
+            f"the `{which}_proj` module's output (by dotted path) on one without, and nothing at all on a "
+            f"fused-qkv family. Pass the loaded model."
+        )
+    found, shape = _qk_norm_shape(model)
+    if not found:
+        raise UnmappedHook(
+            f"{type(model).__name__} exposes no `qk_norm` quirk; pass an EagerModel, its `.arch`, or "
+            f"`.arch.quirks` so that {hook_name!r} can tell a QK-norm family from one without"
+        )
+    if shape is not None:
+        return Address(f"{which}_norm_in", layer)
+
+    arch: Any = getattr(model, "arch", None)
+    quirks = getattr(arch, "quirks", None) or getattr(model, "quirks", None) or model
+    if getattr(quirks, "fused_qkv", False):
+        raise UnmappedHook(
+            f"TransformerLens hook {hook_name!r} is the {role} slice of a fused qkv projection on this "
+            f"model, and no module outputs it alone. Capture the fused module by dotted path and split it "
+            f"with `capture.split_fused_qkv`, which honors the family's packing order -- slicing by eye "
+            f"returns a right-shaped mixture on GPT-NeoX and Falcon."
+        )
+    hf_model = getattr(model, "hf_model", None)
+    accessor = getattr(arch, f"{which}_proj", None)
+    if hf_model is None or accessor is None:
+        raise UnmappedHook(
+            f"TransformerLens hook {hook_name!r} is the `{which}_proj` module's output on a family with no "
+            f"QK-norm, which no canonical point holds; it is addressable only by dotted module path, and "
+            f"that needs the module tree. Pass the loaded EagerModel (the vLLM backend cannot serve it)."
+        )
+    try:
+        module = accessor(layer)
+    except Exception as exc:  # ModuleNotFound, or a block with no attention at this layer
+        raise UnmappedHook(
+            f"TransformerLens hook {hook_name!r}: layer {layer} has no standalone {role} projection to "
+            f"read ({exc}). A low-rank or fused projection has no module that outputs the {role} alone."
+        ) from exc
+    weight = getattr(module, "weight", None)
+    width = int(getattr(module, "out_features", 0) or (weight.shape[0] if weight is not None else 0))
+    heads = arch.n_heads if which == "q" else arch.kv_heads_for_layer(layer)
+    head_dim = arch.head_dim_for_layer(layer)
+    if width != heads * head_dim:
+        raise UnmappedHook(
+            f"TransformerLens hook {hook_name!r}: layer {layer}'s `{which}_proj` is {width} wide where "
+            f"{heads} heads x {head_dim} would be {heads * head_dim}. The usual cause is a double-width "
+            f"query that also carries an output gate, or a per-layer attention shape the config does not "
+            f"state; either way its output is not the {role} alone, so it is not named as one."
+        )
+    path = _module_path(hf_model, module)
+    if path is None:  # pragma: no cover - the accessor found it under hf_model
+        raise UnmappedHook(f"{hook_name!r}: the {role} projection is not registered under the model's module tree")
+    return Address(path)
+
+
+#: The hooks with a head axis TransformerLens indexes as ``act[:, :, head]`` -- the axis SAELens'
+#: ``hook_head_index`` selects -- and which (count, width) pair splits ours. Keyed by the TL suffix
+#: rather than our point, because ``hook_q`` can arrive as a dotted path with no point name at all.
+#: ``hook_pattern``/``hook_attn_scores`` are absent on purpose: their head is axis 1, so the same
+#: index there selects a query position.
+_TLENS_HEAD_AXIS: dict[str, str] = {
+    "attn.hook_z": "z",
+    "hook_z": "z",
+    "attn.hook_v": "value",
+    "hook_v": "value",
+    "attn.hook_q": "query",
+    "hook_q": "query",
+    "attn.hook_k": "key",
+    "hook_k": "key",
+    "attn.q_norm.hook_in": "query",
+    "attn.q_norm.hook_out": "query",
+    "attn.k_norm.hook_in": "key",
+    "attn.k_norm.hook_out": "key",
+}
+
+
+@dataclass(frozen=True)
+class TlensRead:
+    """How to reproduce one TransformerLens hook -- or one head of it -- from an interp-engine capture.
+
+    :func:`tlens_hook_to_point` answers "which point IS this hook" and refuses wherever the answer is
+    "none, but here is the arithmetic". This is the arithmetic, packaged, for the caller that holds a
+    SAELens config and just wants the activations its SAE was trained on::
+
+        read = tlens_read(sae.cfg.hook_name, model, head_index=sae.cfg.hook_head_index)
+        cache = capture(model, tokens, [read.address])
+        acts = read.apply(cache[read.address])
+
+    ``address`` is what to capture. ``apply`` then
+
+    * divides by the tensor's own RMS, gain excluded, when ``pre_gain_eps`` is set -- the
+      ``ln1``/``ln2.hook_normalized`` case, which is reproduced from the norm's input rather than
+      mapped (see :func:`tlens_normalized_hook`);
+    * splits the last axis into ``head_count x head_dim`` and returns head ``head_index`` when one is
+      set, giving TransformerLens' ``act[:, :, head_index]``, ``[..., d_head]``. Without one it
+      returns the capture in our layout, which is flattened where TransformerLens' is per head.
+
+    Everything ``apply`` needs is resolved when the read is built, against the model, so applying it
+    takes no model and is the same on either backend.
+    """
+
+    hook_name: str
+    address: Address
+    layer: int | None = None
+    head_index: int | None = None
+    head_count: int | None = None
+    head_dim: int | None = None
+    #: Whether the capture already carries a head axis (a per-head QK-norm), so no split is needed.
+    per_head_capture: bool = False
+    pre_gain_eps: float | None = None
+
+    def apply(self, captured: torch.Tensor) -> torch.Tensor:
+        """Turn the tensor captured at :attr:`address` into what TransformerLens' hook returned."""
+        out = captured
+        if self.pre_gain_eps is not None:
+            from interp_engine.capture import pre_gain_normalized
+
+            out = pre_gain_normalized(out, self.pre_gain_eps)
+        if self.head_index is None:
+            return out
+        assert self.head_count is not None and self.head_dim is not None
+        if self.per_head_capture:
+            if tuple(out.shape[-2:]) != (self.head_count, self.head_dim):
+                raise ValueError(
+                    f"{self.hook_name!r}: expected a per-head capture ending in "
+                    f"({self.head_count}, {self.head_dim}), got {tuple(out.shape)}"
+                )
+            return out[..., self.head_index, :]
+        if out.shape[-1] != self.head_count * self.head_dim:
+            raise ValueError(
+                f"{self.hook_name!r}: the capture is {out.shape[-1]} wide, but {self.head_count} heads x "
+                f"{self.head_dim} account for {self.head_count * self.head_dim}. Splitting anyway would "
+                f"return a plausible mixture of heads, so this refuses."
+            )
+        return out.reshape(*out.shape[:-1], self.head_count, self.head_dim)[..., self.head_index, :]
+
+
+def _head_shape(kind: str, layer: int, model: object) -> tuple[int, int]:
+    """``(count, width)`` of ``kind``'s heads on ``layer``, read per layer off an ``EagerModel``/``ArchSpec``."""
+    arch: Any = getattr(model, "arch", model)
+    try:
+        if kind == "query":
+            return int(arch.n_heads), int(arch.head_dim_for_layer(layer))
+        if kind == "key":
+            return int(arch.kv_heads_for_layer(layer)), int(arch.head_dim_for_layer(layer))
+        if kind == "value":
+            return int(arch.kv_heads_for_layer(layer)), int(arch.value_head_dim_for_layer(layer))
+        return int(arch.n_heads), int(arch.value_head_dim_for_layer(layer))  # z
+    except AttributeError as exc:
+        raise UnmappedHook(
+            f"{type(model).__name__} cannot say how many heads layer {layer} has or how wide they are; "
+            f"pass the loaded EagerModel or its `.arch` to select a head"
+        ) from exc
+
+
+def _require_pre_sublayer_norms(hook_name: str, normalized: Address, model: object) -> None:
+    """Refuse ``ln{1,2}.hook_normalized`` on a block that has no pre-sublayer norms to sit inside.
+
+    OLMo-2/3 normalize only each sublayer's *output*, so there is no norm whose input is
+    ``resid_pre``/``resid_mid``; TransformerLens' ``ln1``/``ln2`` there are the post-sublayer norms,
+    and dividing the residual by its own RMS gives a right-shaped tensor with a cosine near zero
+    against TransformerLens' (measured: 0.008 and -0.17 at OLMo-2-0425-1B layer 5). The pre-MLP norm
+    is what the engine can locate, and a block without one has no pre-attention norm either on every
+    family this engine knows, so its absence refuses both. Checked only where the module tree is at
+    hand: a vLLM client carries none, and gets the arithmetic unchecked.
+    """
+    arch = getattr(model, "arch", None)
+    pre_mlp_norm = getattr(arch, "pre_mlp_norm", None)
+    if pre_mlp_norm is None or normalized.layer is None:
+        return
+    if pre_mlp_norm(normalized.layer) is None:
+        raise UnmappedHook(
+            f"{hook_name!r}: layer {normalized.layer} of {getattr(arch, 'architecture', 'this model')} has no "
+            f"pre-sublayer norms (it normalizes each sublayer's output instead, as OLMo-2/3 do), so "
+            f"TransformerLens' `ln1`/`ln2` there are post-sublayer norms whose input is the sublayer's "
+            f"output, not the residual. Reproducing it from {normalized} would be wrong by a whole sublayer."
+        )
+
+
+def tlens_read(hook_name: str, model: object | None = None, head_index: int | None = None) -> TlensRead:
+    """Plan the capture that reproduces TransformerLens hook ``hook_name``, optionally one head of it.
+
+    The superset of :func:`tlens_hook_to_point` a SAELens-config consumer needs: everything that maps
+    maps the same way (so pass ``model`` for the same reasons), and on top of it
+
+    * ``blocks.{i}.ln1.hook_normalized`` / ``ln2.hook_normalized`` -- refused by
+      :func:`tlens_hook_to_point` because no point IS that tensor -- become a capture of the norm's
+      input plus the pre-gain division, with the epsilon read off the model's config. RMS-norm
+      families only: on a LayerNorm family TransformerLens' hook also subtracts the mean, which this
+      does not reproduce, so it refuses there, and on OLMo-2/3, which have no pre-sublayer norms
+      for ``ln1``/``ln2`` to name. ``ln_final.hook_normalized`` stays refused (the final norm's input
+      is not a per-layer point on every trunk);
+    * ``head_index`` -- SAELens' ``hook_head_index`` -- selects one head of ``hook_z``, ``hook_v``,
+      ``hook_q``, ``hook_k`` or a QK-norm boundary, which is TransformerLens' ``act[:, :, head]``.
+      Head counts and widths are read *per layer* (Gemma-4's full-attention layers are wider), and
+      ``value``/``key`` index KV heads, as TransformerLens' unrepeated ``hook_v``/``hook_k`` do. A
+      head of ``hook_pattern`` is refused: its head is axis 1, so SAELens' index would select a
+      query position there.
+
+    Raises :class:`UnmappedHook` with the reason for anything it cannot reproduce faithfully.
+    """
+    if head_index is not None and head_index < 0:
+        raise UnmappedHook(f"head_index must be non-negative, got {head_index}")
+
+    normalized = tlens_normalized_hook(hook_name)
+    if normalized is not None:
+        if head_index is not None:
+            raise UnmappedHook(f"{hook_name!r} is a d_model-wide norm tensor; it has no head axis to index")
+        if model is None:
+            raise UnmappedHook(
+                f"{hook_name!r} is reproduced from the norm's input with the model's own epsilon; pass the model"
+            )
+        _require_pre_sublayer_norms(hook_name, normalized, model)
+        from interp_engine.facts import rms_norm_eps_for_model
+
+        eps = rms_norm_eps_for_model(model)
+        if eps is None:
+            raise UnmappedHook(
+                f"{hook_name!r}: this model's norms are not RMS norms, and on a LayerNorm family "
+                f"TransformerLens' `hook_normalized` also subtracts the mean, which `pre_gain_normalized` "
+                f"does not. Capture {normalized} and center it yourself if that is the tensor you need."
+            )
+        return TlensRead(hook_name, normalized, layer=normalized.layer, pre_gain_eps=eps)
+
+    address = tlens_hook_to_point(hook_name, model)
+    match = _BLOCK_RE.match(hook_name)
+    layer = int(match.group(1)) if match else None
+    if head_index is None:
+        return TlensRead(hook_name, address, layer=layer)
+
+    suffix = match.group(2) if match else hook_name
+    kind = _TLENS_HEAD_AXIS.get(suffix)
+    if kind is None or layer is None:
+        reason = (
+            "its head is axis 1 ([batch, head, query, key]), so SAELens' `hook_head_index` would select a "
+            "query position, not a head"
+            if suffix in ("attn.hook_pattern", "hook_pattern", "attn.hook_attn_scores", "hook_attn_scores")
+            else "it has no head axis"
+        )
+        raise UnmappedHook(f"Cannot select head {head_index} of TransformerLens hook {hook_name!r}: {reason}.")
+    if model is None:
+        raise UnmappedHook(
+            f"Selecting a head of {hook_name!r} needs the head count and width of layer {layer}, which "
+            "vary per layer on some families; pass the loaded model"
+        )
+    count, width = _head_shape(kind, layer, model)
+    if head_index >= count:
+        raise UnmappedHook(f"{hook_name!r} has {count} heads on layer {layer}; head_index {head_index} is out of range")
+    per_head = False
+    if address.name in ("q_norm_in", "q_norm_out", "k_norm_in", "k_norm_out"):
+        shape = _qk_norm_shape(model)[1]
+        per_head = str(getattr(shape, "value", shape)) == "per_head"
+    return TlensRead(
+        hook_name,
+        address,
+        layer=layer,
+        head_index=head_index,
+        head_count=count,
+        head_dim=width,
+        per_head_capture=per_head,
+    )
 
 
 def _split(point: str | Address, layer: int | None) -> tuple[str, int, Address]:
