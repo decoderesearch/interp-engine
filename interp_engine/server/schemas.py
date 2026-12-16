@@ -279,22 +279,27 @@ class TopKResponse(BaseModel):
 
 
 class DirectionSetWire(BaseModel):
-    """Directions read at one point: a probe is one row; an SAE encoder is many, with a bias and relu."""
+    """Directions read at one point: a probe is one row; an SAE encoder is many, with a bias and an activation."""
 
     model_config = ConfigDict(extra="forbid")
     point: str
     vectors: TensorPayload | list[list[float]]
     """``[k, width]``, in the basis of the point's rows."""
     bias: TensorPayload | list[float] | None = None
-    nonlinearity: Literal["none", "relu"] = "none"
+    nonlinearity: Literal["none", "relu", "jumprelu", "topk"] = "none"
+    threshold: TensorPayload | list[float] | None = None
+    """``[k]``, with ``jumprelu`` only."""
+    k_active: int | None = Field(default=None, ge=1)
+    """With ``topk`` only: how many directions each row keeps."""
 
     def to_engine(self) -> DirectionSet:
-        bias = None if self.bias is None else decode_tensor(self.bias)
         return DirectionSet(
             point=to_address(self.point),
             vectors=decode_tensor(self.vectors),
-            bias=bias,
+            bias=None if self.bias is None else decode_tensor(self.bias),
             nonlinearity=self.nonlinearity,
+            threshold=None if self.threshold is None else decode_tensor(self.threshold),
+            k_active=self.k_active,
         )
 
 
@@ -303,6 +308,26 @@ class ProjectRequest(BaseModel):
     directions: list[DirectionSetWire] = Field(min_length=1)
     steering: list[SteeringWire] | None = None
     output_dtype: WireDtype = "float32"
+
+
+class ProjectGenerateRequest(BaseModel):
+    prompt_token_ids: list[int] = Field(min_length=1)
+    directions: list[DirectionSetWire] = Field(min_length=1)
+    max_tokens: int = Field(default=64, ge=1)
+    temperature: float = 0.0
+    seed: int | None = None
+    steering: list[SteeringWire] | None = None
+    output_dtype: WireDtype = "float32"
+    stream: bool = True
+
+
+class ProjectGenerateResponse(BaseModel):
+    """The whole generation, for ``stream=false``."""
+
+    token_ids: list[int]
+    """The generated ids."""
+    values: list[TensorPayload]
+    """Per direction set, in order: ``[n_prompt_tokens + len(token_ids) - 1, k]``."""
 
 
 class ProjectResponse(BaseModel):

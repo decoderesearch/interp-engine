@@ -244,6 +244,32 @@ def test_unembed_rows_matches_the_engine(client, model):
             {"prompt_token_ids": [1, 2], "directions": [{"point": "resid_post.0", "vectors": [[0.0, 1.0]]}]},
             "basis of its point",
         ),
+        (
+            "/v1/project",
+            {
+                "prompt_token_ids": [1, 2],
+                "directions": [{"point": "resid_post.0", "vectors": [[0.0] * 768], "nonlinearity": "jumprelu"}],
+            },
+            "threshold",
+        ),
+        (
+            "/v1/project/generate",
+            {
+                "prompt_token_ids": [1, 2],
+                "directions": [{"point": "resid_post.0", "vectors": [[0.0] * 768], "nonlinearity": "topk"}],
+                "max_tokens": 2,
+            },
+            "k_active",
+        ),
+        (
+            "/v1/project/generate",
+            {
+                "prompt_token_ids": [1],
+                "directions": [{"point": "resid_post.0", "vectors": [[0.0] * 768]}],
+                "max_tokens": 17,
+            },
+            "accepts 16",
+        ),
         ("/v1/lens", {"prompt_token_ids": [1, 2], "lenses": [{"layers": [3, 2]}]}, "must ascend"),
         ("/v1/lens", {"prompt_token_ids": [1, 2], "lenses": [{"layers": [2], "jacobian": True}]}, "J_bar"),
         ("/v1/lens", {"prompt_token_ids": [1, 2], "lenses": [{"layers": [2]}], "max_tokens": 17}, "accepts 16"),
@@ -278,6 +304,39 @@ def test_project_matches_the_engine(client, model, ids):
     assert [tuple(g.shape) for g in got] == [(len(ids), 1), (len(ids), 8)]
     for g, e in zip(got, expected, strict=True):
         assert torch.equal(g, e)
+
+
+def test_project_generate_stream_and_whole_agree_with_the_engine(client, model, ids):
+    gen = torch.Generator().manual_seed(4)
+    encoder, bias = torch.randn(6, model.d_model, generator=gen), torch.randn(6, generator=gen)
+    wire = [
+        {
+            "point": "resid_post.6",
+            "vectors": encode_tensor(encoder).model_dump(),
+            "bias": bias.tolist(),
+            "nonlinearity": "topk",
+            "k_active": 2,
+        }
+    ]
+    request = {"prompt_token_ids": ids, "directions": wire, "max_tokens": 3}
+    with client.stream("POST", "/v1/project/generate", headers=AUTH, json=request) as r:
+        assert r.status_code == 200, r.read()
+        lines = [json.loads(line) for line in r.iter_lines() if line]
+    assert lines[0] == {"type": "start"} and lines[-1]["type"] == "done"
+    steps = [line for line in lines if line["type"] == "step"]
+    assert [s["position"] for s in steps] == list(range(len(ids) + 2))
+
+    whole = client.post("/v1/project/generate", headers=AUTH, json={**request, "stream": False}).json()
+    assert [s["next_token_id"] for s in steps[len(ids) - 1 :]] == whole["token_ids"]
+    values = _decode(whole["values"][0])
+    streamed = torch.stack([_decode(s["values"][0]) for s in steps])
+    assert torch.equal(streamed, values)
+
+    s = DirectionSet(point="resid_post.6", vectors=encoder, bias=bias, nonlinearity="topk", k_active=2)
+    expected = asyncio.run(model.project_generation(ids, [s], max_tokens=3))
+    assert expected.token_ids == whole["token_ids"]
+    assert torch.equal(values, expected.values[0])
+    assert int((values != 0).sum(dim=-1).max()) <= 2
 
 
 def _lens_lines(client, request: dict) -> list[dict]:

@@ -183,7 +183,12 @@ from interp_engine.vllm_capture.native import (
     extract_hidden_states_engine_kwargs,
     read_resid_post_from_output,
 )
-from interp_engine.vllm_capture.project import worker_collect_projected
+from interp_engine.vllm_capture.project import (
+    worker_collect_projected,
+    worker_drain_projected,
+    worker_register_projection,
+    worker_release_projection,
+)
 from interp_engine.vllm_capture.requests import _process_point as _process_point
 from interp_engine.vllm_capture.requests import (
     _refuse_unreachable_resid_mid_steer as _refuse_unreachable_resid_mid_steer,
@@ -240,6 +245,9 @@ __all__ = [
     "worker_collect_attn_request",
     "worker_collect_capture",
     "worker_collect_projected",
+    "worker_drain_projected",
+    "worker_register_projection",
+    "worker_release_projection",
     "worker_collect_request",
     "worker_demux_debug",
     "worker_drain_static",

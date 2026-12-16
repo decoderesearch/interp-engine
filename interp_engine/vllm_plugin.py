@@ -56,6 +56,7 @@ from interp_engine.vllm_capture import (
     worker_collect_request,
     worker_collect_static,
     worker_demux_debug,
+    worker_drain_projected,
     worker_drain_request,
     worker_drain_static,
     worker_embed_rows,
@@ -68,9 +69,11 @@ from interp_engine.vllm_capture import (
     worker_lm_head_rows,
     worker_register_attn,
     worker_register_capture,
+    worker_register_projection,
     worker_register_static_capture,
     worker_register_static_write,
     worker_register_steering,
+    worker_release_projection,
     worker_resolvable_attn,
     worker_resolvable_points,
     worker_set_lens_jacobians,
@@ -237,8 +240,17 @@ class InterpWorkerExtension:
     def drain_request(self, req_id: str) -> dict[str, tuple]:
         return worker_drain_request(self, req_id)
 
-    def collect_projected(self, req_id: str, sets: list[dict], static: bool) -> dict[str, tuple]:
+    def collect_projected(self, req_id: str, sets: list[dict] | None, static: bool) -> dict[str, tuple]:
         return worker_collect_projected(self, req_id, sets, static)
+
+    def register_projection(self, req_id: str, sets: list[dict]) -> None:
+        worker_register_projection(self, req_id, sets)
+
+    def drain_projected(self, req_id: str, static: bool) -> dict[str, tuple]:
+        return worker_drain_projected(self, req_id, static)
+
+    def release_projection(self, req_id: str) -> None:
+        worker_release_projection(self, req_id)
 
     def register_steering(
         self,

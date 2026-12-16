@@ -5,8 +5,8 @@
 Needs the ``server`` extra (``pip install 'interp-engine[server]'``).
 
 Endpoints: ``GET /health`` (no auth), ``GET /v1/describe``, and ``POST`` to ``/v1/tokenize``,
-``/v1/serves``, ``/v1/capture``, ``/v1/project``, ``/v1/generate`` and ``/v1/lens`` (NDJSON
-streams), ``/v1/unembed_rows`` and ``/v1/decode_residuals``. The OpenAPI schema is at
+``/v1/serves``, ``/v1/capture``, ``/v1/project``, ``/v1/generate``, ``/v1/project/generate`` and
+``/v1/lens`` (NDJSON streams), ``/v1/unembed_rows`` and ``/v1/decode_residuals``. The OpenAPI schema is at
 ``/openapi.json``.
 """
 

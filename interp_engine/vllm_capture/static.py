@@ -2150,6 +2150,17 @@ def worker_drain_static(worker: object, req_id: str) -> dict[str, tuple]:
     return _encode_harvest(rows, picked, worker)
 
 
+def drain_static_rows(worker: object, req_id: str) -> dict[str, torch.Tensor]:
+    """:func:`worker_drain_static` before encoding, and without the attention sinks."""
+    static = _state(worker)
+    if static is None:
+        return {}
+    picked = static.cap_rows.get(req_id)
+    rows, failure = take_static_rows(static, req_id, final=False)
+    raise_if_any_rank_failed(failure, f"static capture for {req_id}")
+    return _harvest_rows(rows, picked, worker)[0]
+
+
 def _encode_harvest(rows: dict[str, list[torch.Tensor]], picked: _Picked, worker: object) -> dict[str, tuple]:
     """Encode harvested rows, which the caller has already taken out of the worker state."""
     gathered, attn_layers = _harvest_rows(rows, picked, worker)

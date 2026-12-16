@@ -20,7 +20,8 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from interp_engine.address import to_address
-from interp_engine.api import MANIFEST_DIGEST, MANIFEST_VERSION, LensSpec
+from interp_engine.api import MANIFEST_DIGEST, MANIFEST_VERSION, DirectionSet, LensSpec
+from interp_engine.directions import check_directions
 from interp_engine.server import lens
 from interp_engine.server.config import ServerConfig
 from interp_engine.server.runner import Busy, EngineRunner
@@ -28,10 +29,13 @@ from interp_engine.server.schemas import (
     CaptureRequest,
     CaptureResponse,
     DecodeResidualsRequest,
+    DirectionSetWire,
     GenerateRequest,
     GenerateResponse,
     LensRequest,
     LensResponse,
+    ProjectGenerateRequest,
+    ProjectGenerateResponse,
     ProjectRequest,
     ProjectResponse,
     ServesRequest,
@@ -163,9 +167,18 @@ def create_app(config: ServerConfig, *, loader: Callable[[], Any] | None = None)
             raise ValueError(f"token ids {bad[:5]} are outside this model's vocabulary of {state.vocab_limit}")
 
     def steering_spec(
-        model: Any, req: CaptureRequest | GenerateRequest | ProjectRequest | LensRequest
+        model: Any, req: CaptureRequest | GenerateRequest | ProjectRequest | ProjectGenerateRequest | LensRequest
     ) -> list[SteeringSpec] | None:
         return None if req.steering is None else [s.to_spec(model.d_model) for s in req.steering]
+
+    def direction_sets(wire: list[DirectionSetWire]) -> list[DirectionSet]:
+        if len(wire) > config.max_capture_points:
+            raise ValueError(f"{len(wire)} direction sets sent; this server accepts {config.max_capture_points}")
+        sets = [d.to_engine() for d in wire]
+        rows = sum(int(s.vectors.shape[0]) if s.vectors.dim() == 2 else 0 for s in sets)
+        if rows > config.max_directions:
+            raise ValueError(f"{rows} direction rows sent; this server accepts {config.max_directions}")
+        return sets
 
     async def open_heavy(agen: AsyncIterator[Any]) -> AsyncGenerator[Any, None]:
         """A heavy slot and the stream's first item. The caller releases the slot when it is done."""
@@ -359,18 +372,59 @@ def create_app(config: ServerConfig, *, loader: Callable[[], Any] | None = None)
     @app.post("/v1/project")
     async def project(req: ProjectRequest, model: Any = Depends(ready)) -> ProjectResponse:
         check_prompt(req.prompt_token_ids)
-        if len(req.directions) > config.max_capture_points:
-            raise ValueError(
-                f"{len(req.directions)} direction sets sent; this server accepts {config.max_capture_points}"
-            )
-        sets = [d.to_engine() for d in req.directions]
-        rows = sum(int(s.vectors.shape[0]) if s.vectors.dim() == 2 else 0 for s in sets)
-        if rows > config.max_directions:
-            raise ValueError(f"{rows} direction rows sent; this server accepts {config.max_directions}")
+        sets = direction_sets(req.directions)
         spec = steering_spec(model, req)
         async with heavy():
             values = await runner.run(model.project(req.prompt_token_ids, sets, steering_spec=spec))
         return ProjectResponse(values=[encode_tensor(v, req.output_dtype) for v in values])
+
+    @app.post("/v1/project/generate", response_model=None)
+    async def project_generate(
+        req: ProjectGenerateRequest, model: Any = Depends(ready)
+    ) -> StreamingResponse | ProjectGenerateResponse:
+        check_prompt(req.prompt_token_ids)
+        if req.max_tokens > config.max_new_tokens:
+            raise ValueError(f"max_tokens is {req.max_tokens}; this server accepts {config.max_new_tokens}")
+        sets = direction_sets(req.directions)
+        spec = steering_spec(model, req)
+        check_directions(sets)
+        if not req.stream:
+            async with heavy():
+                got = await runner.run(
+                    model.project_generation(
+                        req.prompt_token_ids,
+                        sets,
+                        max_tokens=req.max_tokens,
+                        temperature=req.temperature,
+                        seed=req.seed,
+                        steering_spec=spec,
+                    )
+                )
+            return ProjectGenerateResponse(
+                token_ids=got.token_ids, values=[encode_tensor(v, req.output_dtype) for v in got.values]
+            )
+
+        async def bodies() -> AsyncIterator[dict[str, Any]]:
+            stream = model.project_generation_stream(
+                req.prompt_token_ids,
+                sets,
+                max_tokens=req.max_tokens,
+                temperature=req.temperature,
+                seed=req.seed,
+                steering_spec=spec,
+            )
+            async for step in stream:
+                yield {
+                    "type": "step",
+                    "position": step.position,
+                    "token_id": step.token_id,
+                    "next_token_id": step.next_token_id,
+                    "is_generated": step.is_generated,
+                    "values": [encode_tensor(v, req.output_dtype).model_dump() for v in step.values],
+                }
+
+        items = await open_heavy(bodies())
+        return ndjson(items, {"type": "start"}, lambda n: {"type": "done", "n_steps": n})
 
     @app.post("/v1/lens", response_model=None)
     async def lens_readout(req: LensRequest, model: Any = Depends(ready)) -> StreamingResponse | LensResponse:

@@ -52,7 +52,7 @@ from interp_engine.residual_basis import ResidualBasis
 from interp_engine.sampling import RecommendedSampling, SamplingSettings
 
 if TYPE_CHECKING:
-    from interp_engine.api import DirectionSet, EngineDescription
+    from interp_engine.api import DirectionSet, EngineDescription, ProjectedGeneration, ProjectionStep
 
     # Both import this module, so their types are named here without importing them at runtime.
     from interp_engine.steer import GenStep
@@ -431,6 +431,43 @@ class InterpModel(Protocol):
         """Read each ``DirectionSet`` over one prompt's forward: per set, ``[n_prompt_tokens, k]``
         float32 on CPU. A probe is ``k = 1``; an SAE encoder is many, with a bias and a ReLU. On
         vLLM the worker projects its own rows, so only the values cross the process boundary.
+        """
+        ...
+
+    async def project_generation(
+        self,
+        prompt_token_ids: Sequence[int],
+        directions: Sequence[DirectionSet],
+        *,
+        max_tokens: int = 8,
+        temperature: float = 0.0,
+        seed: int | None = None,
+        steering_spec: Any = None,
+    ) -> ProjectedGeneration:
+        """Generate, reading each ``DirectionSet`` at prompt AND generated positions.
+
+        :meth:`project` over the rows :meth:`capture_generation` would return: per set,
+        ``[prompt_len + generated_len - 1, k]`` float32 on CPU, with the generated ids beside them.
+        On vLLM the worker projects its own rows, so only the values cross the process boundary.
+        """
+        ...
+
+    def project_generation_stream(
+        self,
+        prompt_token_ids: Sequence[int],
+        directions: Sequence[DirectionSet],
+        *,
+        max_tokens: int = 8,
+        temperature: float = 0.0,
+        seed: int | None = None,
+        steering_spec: Any = None,
+    ) -> AsyncIterator[ProjectionStep]:
+        """:meth:`project_generation` one position at a time, as a probe read-out of a generation.
+
+        Each :class:`~interp_engine.api.ProjectionStep` carries the token at its position, the
+        token after it -- which is how each generated token arrives -- and each set's ``[k]``
+        values. vLLM yields a step once its rows and its next token have landed; eager yields every
+        step at the end, as its :meth:`capture_generation_stream` does.
         """
         ...
 

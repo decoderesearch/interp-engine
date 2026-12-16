@@ -40,12 +40,12 @@ if TYPE_CHECKING:
 
 from interp_engine import facts, moe_routing
 from interp_engine.address import Address, to_address
-from interp_engine.api import DirectionSet, EngineDescription, LensSpec, LensStep
+from interp_engine.api import DirectionSet, EngineDescription, LensSpec, LensStep, ProjectedGeneration, ProjectionStep
 from interp_engine.arch import ArchSpec, resolve_arch
 from interp_engine.autograd_support import GradSupport, eager_grad_support
 from interp_engine.chat_formatters import resolve_chat_formatter
 from interp_engine.describe import describe_model
-from interp_engine.directions import project_by_capture
+from interp_engine.directions import project_by_capture, project_generation_by_capture, steps_of
 from interp_engine.facts import factored_projection, text_config
 from interp_engine.loop import visit_index
 from interp_engine.points import LOOP_MESSAGE_POINTS, PointSpec, Scope, known_names, loop_names, point_spec, points_for
@@ -1615,6 +1615,49 @@ class EagerModel:
             steering_spec=steering_spec,
         )
         yield caps, [int(t) for t in completion.token_ids]
+
+    async def project_generation(
+        self,
+        prompt_token_ids: Sequence[int],
+        directions: Sequence[DirectionSet],
+        *,
+        max_tokens: int = 8,
+        temperature: float = 0.0,
+        seed: int | None = None,
+        steering_spec: Any = None,
+    ) -> ProjectedGeneration:
+        """:meth:`capture_generation` of every set's point, then the projection."""
+        return await project_generation_by_capture(
+            self,
+            prompt_token_ids,
+            directions,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            seed=seed,
+            steering_spec=steering_spec,
+        )
+
+    async def project_generation_stream(
+        self,
+        prompt_token_ids: Sequence[int],
+        directions: Sequence[DirectionSet],
+        *,
+        max_tokens: int = 8,
+        temperature: float = 0.0,
+        seed: int | None = None,
+        steering_spec: Any = None,
+    ) -> AsyncIterator[ProjectionStep]:
+        """Every step at the end: eager captures after the loop (see :meth:`capture_generation`)."""
+        generated = await self.project_generation(
+            prompt_token_ids,
+            directions,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            seed=seed,
+            steering_spec=steering_spec,
+        )
+        for step in steps_of(prompt_token_ids, generated):
+            yield step
 
     async def capture_attention(self, prompt_token_ids: Any, layers: Any) -> dict[int, dict[str, torch.Tensor]]:
         """Attention scores, probs and per-head values. See
