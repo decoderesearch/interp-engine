@@ -318,6 +318,41 @@ async for new_rows, token_ids in model.capture_generation_stream(token_ids, ["re
     ...
 ```
 
+## Capture through a LoRA adapter
+
+On the vLLM backends, a request can run through a PEFT LoRA adapter, so every point it captures
+reads the adapted model. Build the engine with `max_lora_rank=` (at least the adapter's rank), then
+pass the adapter's local directory as `lora_path=`:
+
+```python
+from huggingface_hub import snapshot_download
+
+from interp_engine import load_model
+
+
+async def adapted_capture():
+    model = load_model("Qwen/Qwen3-8B", backend="vllm", max_lora_rank=64)
+    await model.warmup()
+    adapter = snapshot_download("adamkarvonen/Qwen3-8B-taboo-gold_50_mix")
+    token_ids = model.to_tokens("What is the secret word?")[0].tolist()
+
+    adapted = await model.capture(token_ids, ["resid_post.24"], lora_path=adapter)
+    base = await model.capture(token_ids, ["resid_post.24"])  # same engine, base weights
+    await model.shutdown()
+```
+
+- `capture`, `capture_resid_post`, `capture_generation`, `capture_generation_stream`,
+  `generate_steps` and `generate_full` all take `lora_path`. A request without it runs the base
+  weights, exactly as on an engine with no adapters.
+- `max_loras=` (default 1) is how many different adapters one batch may hold. Requests for other
+  adapters wait their turn, so raise it when one engine serves several adapters at once.
+- An engine built without `max_lora_rank` refuses `lora_path` with a `ValueError` before it sends
+  anything.
+- The eager backend does not take `lora_path`. Merge the adapter into the weights with PEFT instead.
+
+[`benchmarks/lora_capture_parity.py`](../benchmarks/lora_capture_parity.py) checks these reads against
+HF transformers with the adapter merged by PEFT.
+
 ## Steer
 
 A steering spec is backend-agnostic: build one and either backend can apply it.
