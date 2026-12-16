@@ -60,6 +60,11 @@ cache = capture(model, model.to_tokens("Hello, world"), [point])
 cache[point]  # [batch, pos, ...]
 ```
 
+### Also supported
+
+- **Looped models** (Inkling 2 Mini): each pass through a looped layer gets its own layer index, so `resid_post.20` is layer 8 on its second pass. `model.visit(layer, pass_)` converts. [Details](docs/SUPPORTED_POINTS.md#the-last-seven-rows-need-a-looped-trunk).
+- **LoRA adapters** (vLLM): load with `max_lora_rank=` and pass `lora_path=` to a capture or generation call to read the adapted model.
+
 ### AI Agents
 
 Add "use interp-engine" to your prompt and let your agent figure it out - everything is fully documented in this repo and open source.
