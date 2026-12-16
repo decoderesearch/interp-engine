@@ -11,7 +11,7 @@ from typing import Any
 
 import torch
 
-from interp_engine.steer_specs import SteerMethod, steer_method
+from interp_engine.steer_specs import SteerMethod, steer_method, subspace_patch_basis
 from interp_engine.vllm_capture._tree import _attn_out_proj, _get_layers, _worker_model, absent_point_reason
 
 # --- worker-side steering (additive write-hooks) -----------------------------
@@ -82,6 +82,8 @@ def _make_steer_modifier(spec: dict, dev, dt):
     rescale the projection onto ``vector`` by ``coeff`` (``h -> (I-P)h + coeff*P h``) by adding
     ``(coeff-1)*proj*unit_vector``, matching the eager ``OrthogonalProjector``. ``norm_scaled_add``,
     ``ablate`` and ``swap`` are the lens's writes, as ``interp_engine.steer`` computes them.
+    ``subspace_patch`` takes a ``(2, d)`` ``vector`` and exchanges the residual's two coordinates in
+    its span, as ``interp_engine.steer.subspace_patch_delta`` does.
 
     ``spec["stream"]`` restricts the delta to one residual stream of a hyper-connection trunk; see
     :func:`_one_stream`. Absent or None, every op broadcasts across the stream axis, which is the
@@ -171,6 +173,21 @@ def _make_steer_modifier(spec: dict, dev, dt):
                 return coefficient * (target_unit - source_unit)
 
             return _modify_swap
+
+        case SteerMethod.SUBSPACE_PATCH:
+            # `subspace_patch_delta`'s expression, with the pseudoinverse taken once per spec rather
+            # than per forward. V⁺ and not Vᵀ: the pair is not orthonormal, and the transpose puts the
+            # exchanged coordinates somewhere else while the update still lies in the span, so the
+            # mistake would not show. fp32 throughout, cast back for the add.
+            basis, inverse = subspace_patch_basis(spec["vector"])
+            basis, inverse = basis.to(dev), inverse.to(dev)
+            patch_coeff = float(spec.get("coeff", 1.0))
+
+            def _modify_subspace_patch(full: torch.Tensor) -> torch.Tensor:
+                coordinates = full.to(torch.float32) @ inverse
+                return ((patch_coeff * coordinates.flip(-1) - coordinates) @ basis).to(full.dtype)
+
+            return _modify_subspace_patch
 
 
 def worker_install_steering(worker: object, specs: list[dict]) -> None:

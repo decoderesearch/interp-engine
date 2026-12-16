@@ -41,6 +41,7 @@ class SteerMethod(StrEnum):
     NORM_SCALED_ADD = "norm_scaled_add"
     ABLATE = "ablate"
     SWAP = "swap"
+    SUBSPACE_PATCH = "subspace_patch"
 
 
 def steer_method(value: SteerMethod | str) -> SteerMethod:
@@ -72,6 +73,37 @@ def _check_vector(vector: torch.Tensor | list[float], what: str, *, direction: b
         raise ValueError(f"{what} contains inf or nan values")
     if direction and not v.any():
         raise ValueError(f"{what} is a zero vector, which has no direction")
+
+
+def _as_rows(vector: torch.Tensor | list[list[float]]) -> list[list[float]]:
+    """``vector`` as nested rows, its ``(2, d_model)`` shape kept where :func:`_as_list` would flatten it."""
+    return torch.as_tensor(vector).detach().float().tolist()
+
+
+def subspace_patch_basis(vector: torch.Tensor | list[list[float]]) -> tuple[torch.Tensor, torch.Tensor]:
+    """``(V, V⁺)`` in fp32 for a ``subspace_patch`` vector: the ``(2, d)`` pair and its ``(d, 2)``
+    pseudoinverse. Refuses a pair no backend can patch with, in the same words on every path.
+
+    Every consumer -- the spec, the eager delta, the worker modifier and the static program -- gets the
+    pair through here, so a malformed one is refused client-side before a forward runs, and a worker
+    handed a raw dict refuses it with the same message rather than producing ``nan``.
+
+    fp32 regardless of the model dtype: the pseudoinverse of a coupled pair divides by its smaller
+    singular value, which half precision rounds badly enough to move the coordinates visibly.
+    """
+    v = torch.as_tensor(vector).detach().to(torch.float32)
+    if v.ndim != 2 or v.shape[0] != 2:
+        raise ValueError(
+            f"A subspace_patch vector is two stacked directions of shape (2, d_model), got shape {tuple(v.shape)}"
+        )
+    if not torch.isfinite(v).all():
+        raise ValueError("A subspace_patch vector contains inf or nan values")
+    if int(torch.linalg.matrix_rank(v)) < 2:
+        raise ValueError(
+            "A subspace_patch vector needs two linearly independent rows; these span fewer than two "
+            "dimensions (one row is zero, or the two are parallel), so there are no two coordinates to exchange"
+        )
+    return v, torch.linalg.pinv(v)
 
 
 def _unit(vector: torch.Tensor | list[float]) -> torch.Tensor:
@@ -172,7 +204,32 @@ class SwapSpec:
         _check_vector(self.target, "A swap target vector", direction=True)
 
 
-SteeringOp = AddSpec | ProjectionCapSpec | OrthogonalDecompSpec | NormScaledAddSpec | AblateSpec | SwapSpec
+@dataclass
+class SubspacePatchSpec:
+    """Exchange the residual's two coordinates in the span of a pair of directions.
+
+    ``vector`` is ``(2, d_model)``, two stacked directions ``V`` that need not be orthogonal or unit
+    length. With ``c = V⁺ h`` the residual's coordinates in that basis (``V⁺`` the pseudoinverse) and
+    ``σ`` the exchange of the two, the patch is ``h -> h + Vᵀ(coeff·σ(c) - c)``: ``coeff=1`` is the
+    plain coordinate swap, and other values scale the exchanged coordinates. Everything orthogonal to
+    the span of ``V`` is left alone, and at ``coeff=1`` the patch is its own inverse.
+
+    The coordinates are oblique ones, not the per-direction projections ``h·v̂ᵢ``; the two differ
+    whenever the pair is not orthogonal, which is why this is not two :class:`ProjectionCapSpec` or
+    :class:`SwapSpec` ops. There is no ``normalize``: scaling ``V`` as a whole changes nothing, and
+    rescaling its rows separately changes which coordinates are exchanged.
+    """
+
+    vector: torch.Tensor | list[list[float]]
+    coeff: float = 1.0
+
+    def __post_init__(self) -> None:
+        subspace_patch_basis(self.vector)
+
+
+SteeringOp = (
+    AddSpec | ProjectionCapSpec | OrthogonalDecompSpec | NormScaledAddSpec | AblateSpec | SwapSpec | SubspacePatchSpec
+)
 
 
 @dataclass
@@ -311,6 +368,16 @@ def _worker_specs(spec: SteeringSpec, point: str | None) -> list[dict]:
                         "op": SteerMethod.SWAP.value,
                         "vector": _as_list(op.vector),
                         "target": _as_list(op.target),
+                    }
+                )
+            elif isinstance(op, SubspacePatchSpec):
+                out.append(
+                    {
+                        "layer": int(layer),
+                        **where,
+                        "op": SteerMethod.SUBSPACE_PATCH.value,
+                        "vector": _as_rows(op.vector),
+                        "coeff": float(op.coeff),
                     }
                 )
             else:

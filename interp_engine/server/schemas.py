@@ -25,6 +25,7 @@ from interp_engine.steer_specs import (
     ProjectionCapSpec,
     SteeringOp,
     SteeringSpec,
+    SubspacePatchSpec,
     SwapSpec,
 )
 
@@ -108,8 +109,17 @@ class SwapOp(_Op):
     target: Vector
 
 
+class SubspacePatchOp(BaseModel):
+    """``vector`` is the ``(2, d_model)`` pair, as a payload of that shape or two nested lists."""
+
+    model_config = ConfigDict(extra="forbid")
+    method: Literal["subspace_patch"]
+    vector: TensorPayload | list[list[float]]
+    coeff: float = 1.0
+
+
 SteeringOpWire = Annotated[
-    AdditiveOp | OrthogonalOp | ProjectionCapOp | NormScaledAddOp | AblateOp | SwapOp,
+    AdditiveOp | OrthogonalOp | ProjectionCapOp | NormScaledAddOp | AblateOp | SwapOp | SubspacePatchOp,
     Field(discriminator="method"),
 ]
 
@@ -137,8 +147,17 @@ def _vector(value: Vector, what: str, d_model: int) -> torch.Tensor:
     return v
 
 
+def _pair(value: TensorPayload | list[list[float]], what: str, d_model: int) -> torch.Tensor:
+    v = decode_tensor(value)
+    if tuple(v.shape) != (2, d_model):
+        raise ValueError(f"{what} has shape {list(v.shape)}; it must be [2, {d_model}] for this model")
+    return v
+
+
 def _to_op(op: Any, layer: int, d_model: int) -> SteeringOp:
     what = f"layer {layer} {op.method} vector"
+    if isinstance(op, SubspacePatchOp):
+        return SubspacePatchSpec(vector=_pair(op.vector, what, d_model), coeff=op.coeff)
     v = _vector(op.vector, what, d_model)
     if isinstance(op, AdditiveOp):
         return AddSpec(vector=v, scale=op.scale, normalize=op.normalize)

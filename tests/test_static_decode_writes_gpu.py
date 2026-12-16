@@ -52,6 +52,7 @@ def _specs(width: int) -> dict:
         OrthogonalDecompSpec,
         ProjectionCapSpec,
         SteeringSpec,
+        SubspacePatchSpec,
         SwapSpec,
     )
 
@@ -64,6 +65,7 @@ def _specs(width: int) -> dict:
         "norm_scaled_add": NormScaledAddSpec(vector=v, strength=0.4, max_fraction=0.3),
         "ablate": AblateSpec(vector=t),
         "swap": SwapSpec(vector=t, target=v),
+        "subspace_patch": SubspacePatchSpec(vector=torch.stack([t, v]), coeff=-4.0),
     }
     return {
         name: SteeringSpec(layers={int(MID.layer): LayerSteeringSpec(operations=[op])}, point="resid_post")
@@ -145,7 +147,7 @@ def _assert_matches(runs, key, what: str) -> None:
     assert hooked_ids == static_ids, f"{what}: greedy ids {static_ids} != hooked {hooked_ids}"
 
 
-METHODS = ["additive", "orthogonal", "projection_cap", "norm_scaled_add", "ablate", "swap"]
+METHODS = ["additive", "orthogonal", "projection_cap", "norm_scaled_add", "ablate", "swap", "subspace_patch"]
 
 
 @pytest.mark.parametrize("generated", [True, False], ids=["generated", "prompt_only"])

@@ -12,7 +12,7 @@ import torch
 
 from interp_engine.address import Address
 from interp_engine.vllm_capture.static import _Site
-from interp_engine.vllm_capture.static_program import StaticWriteProgram, apply_ops, compile_op
+from interp_engine.vllm_capture.static_program import StaticWriteProgram, apply_ops, compile_ops
 
 pytestmark = [
     pytest.mark.gpu,
@@ -39,7 +39,12 @@ def _specs(width: int, seed: int) -> list[dict]:
         {"op": "norm_scaled_add", "vector": (v / v.norm()).tolist(), "coeff": 0.4, "max_fraction": 0.3},
         {"op": "ablate", "vector": t.tolist()},
         {"op": "swap", "vector": v.tolist(), "target": t.tolist()},
+        {"op": "subspace_patch", "vector": torch.stack([v, t]).tolist(), "coeff": 0.7},
     ]
+
+
+def _ops(specs: list[dict]) -> list:
+    return [op for s in specs for op in compile_ops(s)]
 
 
 def _expected(hidden, residual, layout, writers):
@@ -50,7 +55,7 @@ def _expected(hidden, residual, layout, writers):
     for rid, n in layout:
         if rid in writers:
             rows = slice(offset, offset + n)
-            out[rows] += apply_ops(full[rows], [compile_op(s) for s in writers[rid]])
+            out[rows] += apply_ops(full[rows], _ops(writers[rid]))
         offset += n
     return out
 
@@ -87,7 +92,7 @@ def test_a_stream_op_writes_only_its_stream() -> None:
     program.register("a", {site: specs}, skip=(), prompt_len=10, generated=True)
     program.fill_rows(["a"], [3], [0], lambda r: r)
     hidden = torch.randn(3, streams, width, device=DEV)
-    want = hidden + apply_ops(hidden, [compile_op(s) for s in specs])
+    want = hidden + apply_ops(hidden, _ops(specs))
     program.launch(site, hidden, None, 3)
     torch.testing.assert_close(hidden, want, rtol=1e-4, atol=1e-4)
 
@@ -102,7 +107,7 @@ def test_a_strided_view_is_written_in_place() -> None:
     program.fill_rows(["a"], [4], [0], lambda r: r)
     fused = torch.randn(4, 3 * width, device=DEV)
     view = fused[:, 2 * width :]
-    want = view + apply_ops(view, [compile_op(s) for s in specs])
+    want = view + apply_ops(view, _ops(specs))
     untouched = fused[:, : 2 * width].clone()
     program.launch(site, view, None, 4)
     torch.testing.assert_close(view, want, rtol=1e-4, atol=1e-4)
@@ -132,7 +137,7 @@ def test_a_graph_recorded_with_nothing_registered_replays_later_writes() -> None
     program.fill_rows(["a", "b"], [1, 1], [3, 2], lambda r: r)
     graph.replay()
     want = source.clone()
-    want[1:2] += apply_ops(source[1:2], [compile_op(s) for s in writers["b"]])
+    want[1:2] += apply_ops(source[1:2], _ops(writers["b"]))
     torch.testing.assert_close(hidden[:2], want[:2], rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(hidden[2:], source[2:])
 
