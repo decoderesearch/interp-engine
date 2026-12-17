@@ -85,6 +85,7 @@ def select_stream(t: torch.Tensor, stream: int, what: str) -> torch.Tensor:
 
 
 _PAYLOAD_DTYPES = {
+    "torch.float64": torch.float64,
     "torch.float32": torch.float32,
     "torch.float16": torch.float16,
     "torch.bfloat16": torch.bfloat16,

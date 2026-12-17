@@ -39,16 +39,22 @@ from interp_engine.vllm_capture.lens.unembed import (
 from interp_engine.vllm_capture.lens.unembed import _worker_unembed_layer as _worker_unembed_layer
 from interp_engine.vllm_capture.lens.unembed import _worker_unembed_weight as _worker_unembed_weight
 from interp_engine.vllm_capture.lens.unembed import (
+    decode_direction_logit_parts,
     merge_lm_head_row_payloads,
+    worker_direction_logits,
     worker_embed_rows,
+    worker_final_norm_fold,
     worker_lm_head_rows,
     worker_unembed,
 )
 
 __all__ = [
+    "decode_direction_logit_parts",
     "lens_wire_to_steer_spec",
     "merge_lm_head_row_payloads",
+    "worker_direction_logits",
     "worker_embed_rows",
+    "worker_final_norm_fold",
     "worker_install_lens_intervention",
     "worker_lens_capture_readout",
     "worker_lens_readout",

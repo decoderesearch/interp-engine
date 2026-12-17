@@ -52,7 +52,14 @@ from interp_engine.residual_basis import ResidualBasis
 from interp_engine.sampling import RecommendedSampling, SamplingSettings
 
 if TYPE_CHECKING:
-    from interp_engine.api import DirectionSet, EngineDescription, ProjectedGeneration, ProjectionStep
+    from interp_engine.api import (
+        DirectionLogitsTopK,
+        DirectionSet,
+        EngineDescription,
+        FinalNormFold,
+        ProjectedGeneration,
+        ProjectionStep,
+    )
 
     # Both import this module, so their types are named here without importing them at runtime.
     from interp_engine.steer import GenStep
@@ -639,6 +646,39 @@ class InterpModel(Protocol):
         weight, or the tied embedding on a family with no separate head. An id outside the vocab
         raises ``ValueError`` before any device indexing: an out-of-range gather on CUDA is a
         device-side assert that poisons the whole context.
+        """
+        ...
+
+    async def final_norm_fold(self) -> FinalNormFold:
+        """The final norm's effective per-dimension gain, and whether it removes the mean first.
+
+        What :meth:`direction_logits` folds into the head, for a caller that holds ``W_U`` itself:
+        ``gain[:, None] * W_U^T`` (after centering a direction, when ``centers``) is the unembed
+        TransformerLens leaves after folding the final norm. ``gain`` is ``[d_model]`` float32 on the
+        CPU, read off the norm (``1 + weight`` on the offset RMSNorms); no forward pass. See
+        :mod:`interp_engine.folded_unembed`.
+        """
+        ...
+
+    async def direction_logits(self, directions: torch.Tensor, *, center_vocab: bool = False) -> torch.Tensor:
+        """``[k, d_model]`` residual-space directions to ``[k, vocab]`` float32 logit weights, on the CPU.
+
+        ``(center(d) * gain) @ W_U^T``: the head with the final norm's gain (and a LayerNorm's mean
+        removal) folded in, and nothing else -- no bias, no softcap or logit scale, no ``1/rms``. That
+        is what a direction does to the logits, for ranking tokens by an SAE feature or a probe. It is
+        not :meth:`decode_residuals`, which runs a whole residual through the real norm and head and
+        returns the logits of that residual. ``center_vocab`` subtracts each row's mean over the
+        vocabulary, which changes values and not order. See :mod:`interp_engine.folded_unembed`.
+        """
+        ...
+
+    async def direction_logits_topk(
+        self, directions: torch.Tensor, top_n: int, *, center_vocab: bool = False
+    ) -> DirectionLogitsTopK:
+        """:meth:`direction_logits` reduced to the ``top_n`` largest and smallest of each direction.
+
+        Reduced where the head is, so a vLLM worker sends back ``[k, top_n]`` rather than
+        ``[k, vocab]``. ``center_vocab`` still uses the mean over the whole vocabulary.
         """
         ...
 

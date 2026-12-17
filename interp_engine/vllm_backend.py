@@ -32,7 +32,16 @@ import torch
 from interp_engine import facts
 from interp_engine._loop import refuse_foreign_loop
 from interp_engine.address import Address, format_address, to_address
-from interp_engine.api import DirectionSet, EngineDescription, LensSpec, LensStep, ProjectedGeneration, ProjectionStep
+from interp_engine.api import (
+    DirectionLogitsTopK,
+    DirectionSet,
+    EngineDescription,
+    FinalNormFold,
+    LensSpec,
+    LensStep,
+    ProjectedGeneration,
+    ProjectionStep,
+)
 from interp_engine.autograd_support import GradSupport, vllm_grad_support
 from interp_engine.describe import describe_model
 from interp_engine.directions import (
@@ -3636,6 +3645,48 @@ class VLLMModel:
         )
         out = results[0] if isinstance(results, list | tuple) else results
         return decode_tensor_payload(out["rows"]), [bool(flag) for flag in out["transported"]]
+
+    async def final_norm_fold(self) -> FinalNormFold:
+        """The worker's final norm's effective gain and whether it centers. See the protocol.
+
+        The norm is replicated under tensor parallelism, so rank 0's answer is every rank's.
+        """
+        from interp_engine.vllm_capture import decode_tensor_payload
+
+        await self._ensure_engine()
+        results = await self.engine.collective_rpc("final_norm_fold")
+        out = results[0] if isinstance(results, list | tuple) else results
+        return FinalNormFold(gain=decode_tensor_payload(out["gain"]).float(), centers=bool(out["centers"]))
+
+    async def direction_logits(self, directions: torch.Tensor, *, center_vocab: bool = False) -> torch.Tensor:
+        """Folded-unembed logit weights of ``[k, d_model]`` directions. See the protocol.
+
+        Each rank multiplies by its own vocab shard of the head and sends that slice back, so this
+        ships ``[k, vocab]`` float32 in all: use :meth:`direction_logits_topk` when only the ends are
+        wanted.
+        """
+        return (await self._direction_logits(directions, None, center_vocab))["logits"]
+
+    async def direction_logits_topk(
+        self, directions: torch.Tensor, top_n: int, *, center_vocab: bool = False
+    ) -> DirectionLogitsTopK:
+        """The ``top_n`` largest and smallest folded-unembed logit weights, reduced on the worker. See the protocol."""
+        return DirectionLogitsTopK(**(await self._direction_logits(directions, int(top_n), center_vocab)))
+
+    async def _direction_logits(
+        self, directions: torch.Tensor, top_n: int | None, center_vocab: bool
+    ) -> dict[str, torch.Tensor]:
+        from interp_engine.folded_unembed import checked_directions, merge_partial_logits
+        from interp_engine.vllm_capture import decode_direction_logit_parts, encode_tensor_payload
+
+        rows = checked_directions(directions, int(self.d_model))
+        if top_n is not None and top_n < 1:
+            raise ValueError(f"top_n must be at least 1, got {top_n}")
+        await self._ensure_engine()
+        payload = encode_tensor_payload(rows.float().cpu())
+        results = await self.engine.collective_rpc("direction_logits", args=(payload, top_n, int(self.vocab_size)))
+        parts = decode_direction_logit_parts(list(results) if isinstance(results, list | tuple) else [results])
+        return merge_partial_logits(parts, int(self.vocab_size), top_n, center_vocab)
 
     async def unembed_rows(self, token_ids: Sequence[int]) -> torch.Tensor:
         """Return ``W_U[token_ids]`` ([k, d_model]) -- unembedding directions for jlens steering.

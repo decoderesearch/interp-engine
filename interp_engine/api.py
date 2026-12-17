@@ -21,12 +21,14 @@ if TYPE_CHECKING:
     from interp_engine.steer import GenStep
 
 MANIFEST_VERSION = 1
-MANIFEST_DIGEST = "eb9dbf702e4a7d65"
+MANIFEST_DIGEST = "bd24261816250b57"
 
 __all__ = [
+    "DirectionLogitsTopK",
     "DirectionSet",
     "EngineAPI",
     "EngineDescription",
+    "FinalNormFold",
     "LensSpec",
     "LensStep",
     "MANIFEST_DIGEST",
@@ -89,6 +91,39 @@ class LensStep:
     """Per LensSpec, [n_layers, k] token ids, best first."""
     top_probs: list[torch.Tensor]
     """Per LensSpec, [n_layers, k] float32 probabilities over the full vocabulary."""
+
+
+@dataclass(frozen=True)
+class FinalNormFold:
+    """The linear part of the final norm, as it applies to a residual-space direction: what
+    direction_logits folds into the head. Equal to TransformerLens folding the final norm into
+    W_U.
+    """
+
+    gain: torch.Tensor
+    """[d_model] float32, the norm's effective per-dimension scale: weight on a LayerNorm or an
+    RMSNorm, 1 + weight on an offset RMSNorm (Gemma, Qwen 3.5), ones on a norm with no weight.
+    """
+    centers: bool
+    """Whether the norm removes the mean first (a LayerNorm), so a direction is centered before the
+    gain.
+    """
+
+
+@dataclass(frozen=True)
+class DirectionLogitsTopK:
+    """The largest and smallest folded-unembed logit weights of each direction, as
+    direction_logits_topk returns them.
+    """
+
+    top_ids: torch.Tensor
+    """[k, top_n] int64 token ids, largest logit weight first."""
+    top_values: torch.Tensor
+    """[k, top_n] float32, the logit weights of top_ids."""
+    bottom_ids: torch.Tensor
+    """[k, top_n] int64 token ids, most negative logit weight first."""
+    bottom_values: torch.Tensor
+    """[k, top_n] float32, the logit weights of bottom_ids."""
 
 
 @dataclass(frozen=True)
@@ -282,6 +317,36 @@ class EngineAPI(Protocol):
     async def decode_residuals(self, residuals: torch.Tensor, *, detach: bool = True) -> torch.Tensor:
         """Decode [n_rows, d_model] residuals to [n_rows, vocab] logits through the final norm, the
         unembed and the family's post-unembed arithmetic (softcap included).
+        """
+        ...
+
+    async def final_norm_fold(self) -> FinalNormFold:
+        """The final norm's effective gain and whether it centers, read off the norm itself. No
+        forward pass. What direction_logits folds into the head, for a caller holding W_U of its
+        own.
+        """
+        ...
+
+    async def direction_logits(self, directions: torch.Tensor, *, center_vocab: bool = False) -> torch.Tensor:
+        """[k, d_model] residual-space directions to [k, vocab] float32 logit weights through the
+        folded unembed, (center(d) * gain) @ W_U^T: the final norm's gain (and mean removal, on a
+        LayerNorm) folded into the head, with no bias, softcap, logit scale or 1/rms. What a
+        direction does to the logits, for ranking tokens by an SAE feature or a probe; not
+        decode_residuals, which runs a whole residual through the real norm and head.
+        center_vocab removes each row's mean over the vocabulary.
+        """
+        ...
+
+    async def direction_logits_topk(
+        self,
+        directions: torch.Tensor,
+        top_n: int,
+        *,
+        center_vocab: bool = False,
+    ) -> DirectionLogitsTopK:
+        """direction_logits reduced to the top_n largest and smallest logit weights of each
+        direction, where the head is. Under vLLM only these cross from the worker, never [k,
+        vocab].
         """
         ...
 

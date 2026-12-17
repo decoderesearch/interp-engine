@@ -165,8 +165,11 @@ from interp_engine.vllm_capture.lens import _worker_final_norm as _worker_final_
 from interp_engine.vllm_capture.lens import _worker_logits_processor as _worker_logits_processor
 from interp_engine.vllm_capture.lens import _worker_unembed_weight as _worker_unembed_weight
 from interp_engine.vllm_capture.lens import (
+    decode_direction_logit_parts,
     merge_lm_head_row_payloads,
+    worker_direction_logits,
     worker_embed_rows,
+    worker_final_norm_fold,
     worker_install_lens_intervention,
     worker_lens_capture_readout,
     worker_lens_readout,
@@ -216,6 +219,7 @@ from interp_engine.vllm_capture.static import (
 from interp_engine.vllm_capture.steering import worker_clear_steering, worker_install_steering
 
 __all__ = [
+    "decode_direction_logit_parts",
     "ATTN_STATIC_POINT",
     "ATTN_PAYLOAD_ROLES",
     "DEFAULT_HS_STORAGE_PATH",
@@ -254,6 +258,8 @@ __all__ = [
     "worker_drain_request",
     "worker_install_capture",
     "worker_embed_rows",
+    "worker_direction_logits",
+    "worker_final_norm_fold",
     "worker_install_lens_intervention",
     "worker_install_steering",
     "worker_lens_capture_readout",

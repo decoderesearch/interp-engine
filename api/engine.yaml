@@ -118,6 +118,36 @@ records:
       top_probs:
         type: "list[tensor]"
         doc: Per LensSpec, [n_layers, k] float32 probabilities over the full vocabulary.
+  FinalNormFold:
+    doc: >-
+      The linear part of the final norm, as it applies to a residual-space direction: what
+      direction_logits folds into the head. Equal to TransformerLens folding the final norm into W_U.
+    fields:
+      gain:
+        type: tensor
+        doc: >-
+          [d_model] float32, the norm's effective per-dimension scale: weight on a LayerNorm or an
+          RMSNorm, 1 + weight on an offset RMSNorm (Gemma, Qwen 3.5), ones on a norm with no weight.
+      centers:
+        type: bool
+        doc: Whether the norm removes the mean first (a LayerNorm), so a direction is centered before the gain.
+
+  DirectionLogitsTopK:
+    doc: The largest and smallest folded-unembed logit weights of each direction, as direction_logits_topk returns them.
+    fields:
+      top_ids:
+        type: tensor
+        doc: "[k, top_n] int64 token ids, largest logit weight first."
+      top_values:
+        type: tensor
+        doc: "[k, top_n] float32, the logit weights of top_ids."
+      bottom_ids:
+        type: tensor
+        doc: "[k, top_n] int64 token ids, most negative logit weight first."
+      bottom_values:
+        type: tensor
+        doc: "[k, top_n] float32, the logit weights of bottom_ids."
+
   DirectionSet:
     doc: >-
       Directions read at one point. A probe is one direction; an SAE encoder is many, with a bias
@@ -449,6 +479,61 @@ operations:
         inputs:
           residuals: {capture: {prompt: "The capital of France is", point: "resid_post.{mid}"}}
         compare: logits
+
+  final_norm_fold:
+    kind: async
+    params: {}
+    returns: FinalNormFold
+    doc: >-
+      The final norm's effective gain and whether it centers, read off the norm itself. No forward
+      pass. What direction_logits folds into the head, for a caller holding W_U of its own.
+    cases:
+      - name: gain
+        inputs: {}
+        compare: weights
+
+  direction_logits:
+    kind: async
+    params:
+      directions: {type: tensor, positional: true}
+      center_vocab: {type: bool, default: false}
+    returns: tensor
+    doc: >-
+      [k, d_model] residual-space directions to [k, vocab] float32 logit weights through the folded
+      unembed, (center(d) * gain) @ W_U^T: the final norm's gain (and mean removal, on a LayerNorm)
+      folded into the head, with no bias, softcap, logit scale or 1/rms. What a direction does to
+      the logits, for ranking tokens by an SAE feature or a probe; not decode_residuals, which runs a
+      whole residual through the real norm and head. center_vocab removes each row's mean over the
+      vocabulary.
+    cases:
+      - name: random_directions
+        inputs:
+          directions: {randn: {shape: [3, "{d_model}"], seed: 30}}
+        compare: logits
+      - name: centered
+        inputs:
+          directions: {randn: {shape: [2, "{d_model}"], seed: 31}}
+          center_vocab: true
+        compare: logits
+
+  direction_logits_topk:
+    kind: async
+    params:
+      directions: {type: tensor, positional: true}
+      top_n: {type: int, positional: true}
+      center_vocab: {type: bool, default: false}
+    returns: DirectionLogitsTopK
+    doc: >-
+      direction_logits reduced to the top_n largest and smallest logit weights of each direction,
+      where the head is. Under vLLM only these cross from the worker, never [k, vocab].
+    cases:
+      - name: top_and_bottom
+        inputs:
+          directions: {randn: {shape: [3, "{d_model}"], seed: 32}}
+          top_n: 5
+          center_vocab: true
+        compare: logits
+        fields: [top_values, bottom_values]
 
   set_lens_jacobians:
     kind: async
