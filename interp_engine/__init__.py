@@ -16,7 +16,14 @@ from interp_engine.address import (
     parse_address,
     to_address,
 )
-from interp_engine.api import DirectionSet, EngineAPI, ProjectedGeneration, ProjectionStep
+from interp_engine.api import (
+    DirectionLogitsTopK,
+    DirectionSet,
+    EngineAPI,
+    FinalNormFold,
+    ProjectedGeneration,
+    ProjectionStep,
+)
 from interp_engine.arch import (
     ArchSpec,
     Quirks,
@@ -294,7 +301,9 @@ __all__ = [
     "vllm_residual_basis",
     # Reading directions: probes and SAE encoders, read by `project` / `project_generation` on any
     # backend, projected on the vLLM worker so only the values cross.
+    "DirectionLogitsTopK",
     "DirectionSet",
+    "FinalNormFold",
     "ProjectedGeneration",
     "ProjectionStep",
     "from_saelens",

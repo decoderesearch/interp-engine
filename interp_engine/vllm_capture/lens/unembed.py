@@ -19,6 +19,7 @@ from typing import Any
 import torch
 
 from interp_engine import facts
+from interp_engine.folded_unembed import checked_directions, fold_directions, partial_logits, probe_norm_gain
 from interp_engine.vllm_capture._payload import decode_tensor_payload, encode_tensor_payload
 from interp_engine.vllm_capture._tree import (
     _walk_trunk,
@@ -315,3 +316,91 @@ def merge_lm_head_row_payloads(token_ids: list[int], rank_payloads: list[dict]) 
         )
     assert out is not None
     return out
+
+
+# --- the folded unembed (logit weights of a direction) -------------------------------------
+#
+# The arithmetic is :mod:`interp_engine.folded_unembed`'s, the same functions eager calls; what is
+# worker-specific is only where the norm and the head's rows are, and which rows of a shard are real.
+
+
+def _local_vocab_slices(layer: torch.nn.Module, vocab_size: int) -> list[tuple[int, int, int]]:
+    """``(local_start, local_end, global_start)`` for each run of real vocab rows in this rank's head.
+
+    vLLM pads the head to a multiple of 64 rows and, under tensor parallelism, gives each rank one
+    shard of it, with LoRA's added vocab after the padding. Its ``shard_indices`` say which local
+    rows hold which ids; the padding rows hold nothing and must not reach a top-k or a vocab mean.
+    Without ``shard_indices`` the weight is the plain head, cut to the vocab.
+    """
+    weight = layer.weight
+    assert isinstance(weight, torch.Tensor)
+    shard = getattr(layer, "shard_indices", None)
+    if shard is None:
+        return [(0, min(int(weight.shape[0]), int(vocab_size)), 0)]
+    org_start, org_end = int(shard.org_vocab_start_index), int(shard.org_vocab_end_index)
+    added_start, added_end = int(shard.added_vocab_start_index), int(shard.added_vocab_end_index)
+    n_org = org_end - org_start
+    slices = [(0, n_org, org_start)] if n_org > 0 else []
+    if added_end > added_start:
+        local = n_org + int(shard.num_org_vocab_padding)
+        slices.append((local, local + added_end - added_start, added_start))
+    return slices
+
+
+def worker_final_norm_fold(worker: object) -> dict[str, Any]:
+    """The final norm's effective gain and whether it centers; see :func:`probe_norm_gain`.
+
+    The norm is replicated under tensor parallelism, so every rank gives the same answer.
+    """
+    model = _worker_model(worker)
+    d_model = int(_worker_unembed_weight(model).shape[-1])
+    try:
+        norm: torch.nn.Module | None = _worker_final_norm(model)
+    except RuntimeError:
+        norm = None
+    gain, centers = probe_norm_gain(norm, d_model)
+    return {"gain": encode_tensor_payload(gain), "centers": centers}
+
+
+def worker_direction_logits(worker: object, payload: tuple, top_n: int | None, vocab_size: int) -> dict[str, Any]:
+    """This rank's part of the folded-unembed logit weights of ``[k, d_model]`` directions.
+
+    The directions are folded through this rank's own final norm and multiplied by its shard of the
+    head; the client joins the parts with :func:`merge_partial_logits`. With ``top_n`` only the
+    ``top_n`` largest and smallest per direction leave the worker, not ``[k, vocab]``.
+    """
+    model = _worker_model(worker)
+    layer = _worker_unembed_layer(model)
+    weight = layer.weight
+    assert isinstance(weight, torch.Tensor)
+    d_model = int(weight.shape[-1])
+    try:
+        norm: torch.nn.Module | None = _worker_final_norm(model)
+    except RuntimeError:
+        norm = None
+    gain, centers = probe_norm_gain(norm, d_model)
+    directions = checked_directions(decode_tensor_payload(payload), d_model)
+    with torch.no_grad():
+        folded = fold_directions(directions.to(weight.device), gain, centers)
+        part = partial_logits(folded, weight, _local_vocab_slices(layer, vocab_size), top_n)
+    out: dict[str, Any] = {"sum": encode_tensor_payload(part["sum"]), "count": int(part["count"])}
+    if top_n is None:
+        out["slices"] = [(int(start), encode_tensor_payload(t)) for start, t in part["slices"]]
+    else:
+        for key in ("top_values", "top_ids", "bottom_values", "bottom_ids"):
+            out[key] = encode_tensor_payload(part[key])
+    return out
+
+
+def decode_direction_logit_parts(rank_payloads: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Every rank's :func:`worker_direction_logits` payload as tensors, for :func:`merge_partial_logits`."""
+    parts = []
+    for payload in rank_payloads:
+        part: dict[str, Any] = {"sum": decode_tensor_payload(payload["sum"]), "count": int(payload["count"])}
+        if "slices" in payload:
+            part["slices"] = [(int(start), decode_tensor_payload(t)) for start, t in payload["slices"]]
+        else:
+            for key in ("top_values", "top_ids", "bottom_values", "bottom_ids"):
+                part[key] = decode_tensor_payload(payload[key])
+        parts.append(part)
+    return parts

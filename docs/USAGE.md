@@ -570,6 +570,33 @@ explicitly. Two different contracts, deliberately — see
 [ARCHITECTURE_QUIRKS.md](ARCHITECTURE_QUIRKS.md#vllm-compute_logits-is-not-a-bare-unembed) for why
 the vLLM path can never hand back a bare unembed.
 
+## What a direction does to the logits
+
+An SAE feature's decoder row, a probe or a steering vector is a *direction*, not a residual, and the
+question for it is which tokens it pushes up and down. `direction_logits` answers that through the
+**folded unembed**: the final norm's gain folded into the head, as TransformerLens folds it into
+`W_U` at load.
+
+```python
+sync = sync_model(model)
+weights = sync.direction_logits(sae_decoder_rows)  # [k, vocab] float32, on the CPU
+ends = sync.direction_logits_topk(sae_decoder_rows, 10, center_vocab=True)
+ends.top_ids, ends.top_values  # [k, 10] each, largest first; bottom_ids / bottom_values likewise
+```
+
+It computes `(center(d) * gain) @ W_U^T`. `gain` is the final norm's effective per-dimension scale
+(`1 + weight` on the offset RMSNorms of Gemma and Qwen 3.5), and `center` removes the mean on a
+LayerNorm, which the norm would. Nothing else is applied: no bias, no softcap or logit scale, and no
+`1 / rms`, which depends on the residual a direction is added to and is the same for every token. So
+these are logit *weights*, for ranking and comparing tokens; `decode_residuals` is what gives the
+logits of an actual residual.
+
+Leaving the gain out (`d @ W_U^T` on the raw head) ranks tokens by the wrong dimensions wherever the
+gain is uneven. On GPT-2 it puts `" the"`, `","` and `" and"` at the bottom of almost every SAE
+feature. `final_norm_fold()` returns the gain and whether the norm centers, for a caller that holds
+`W_U` itself. On vLLM the norm is in the worker, and `direction_logits_topk` reduces there, so only
+`[k, top_n]` crosses back; `direction_logits` sends the whole `[k, vocab]`.
+
 ## Lifecycle
 
 `await model.shutdown()` releases device memory and is idempotent. **It is required before loading a

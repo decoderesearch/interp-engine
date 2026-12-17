@@ -56,10 +56,12 @@ from interp_engine.vllm_capture import (
     worker_collect_request,
     worker_collect_static,
     worker_demux_debug,
+    worker_direction_logits,
     worker_drain_projected,
     worker_drain_request,
     worker_drain_static,
     worker_embed_rows,
+    worker_final_norm_fold,
     worker_install_capture,
     worker_install_lens_intervention,
     worker_install_steering,
@@ -231,6 +233,12 @@ class InterpWorkerExtension:
 
     def embed_rows(self, token_ids: list[int]) -> tuple:
         return worker_embed_rows(self, token_ids)
+
+    def final_norm_fold(self) -> dict[str, Any]:
+        return worker_final_norm_fold(self)
+
+    def direction_logits(self, payload: tuple, top_n: int | None, vocab_size: int) -> dict[str, Any]:
+        return worker_direction_logits(self, payload, top_n, vocab_size)
 
     # --- per-request demux: concurrent capture + steering --------------------
     def register_capture(self, req_id: str, points: list[str]) -> None:

@@ -40,7 +40,16 @@ if TYPE_CHECKING:
 
 from interp_engine import facts, moe_routing
 from interp_engine.address import Address, to_address
-from interp_engine.api import DirectionSet, EngineDescription, LensSpec, LensStep, ProjectedGeneration, ProjectionStep
+from interp_engine.api import (
+    DirectionLogitsTopK,
+    DirectionSet,
+    EngineDescription,
+    FinalNormFold,
+    LensSpec,
+    LensStep,
+    ProjectedGeneration,
+    ProjectionStep,
+)
 from interp_engine.arch import ArchSpec, resolve_arch
 from interp_engine.autograd_support import GradSupport, eager_grad_support
 from interp_engine.chat_formatters import resolve_chat_formatter
@@ -1956,6 +1965,42 @@ class EagerModel:
         weight: torch.Tensor = self.arch.lm_head.weight  # pyright: ignore[reportAssignmentType]
         ids = checked_vocab_ids(token_ids, int(weight.shape[0]))
         return weight[ids].detach()
+
+    async def final_norm_fold(self) -> FinalNormFold:
+        """The final norm's effective gain and whether it centers, off ``arch.final_norm``. See the protocol."""
+        from interp_engine.folded_unembed import probe_norm_gain
+
+        gain, centers = probe_norm_gain(self.arch.final_norm, int(self.d_model))
+        return FinalNormFold(gain=gain, centers=centers)
+
+    async def direction_logits(self, directions: torch.Tensor, *, center_vocab: bool = False) -> torch.Tensor:
+        """Folded-unembed logit weights of ``[k, d_model]`` directions. See the protocol."""
+        return self._direction_logits(directions, None, center_vocab)["logits"]
+
+    async def direction_logits_topk(
+        self, directions: torch.Tensor, top_n: int, *, center_vocab: bool = False
+    ) -> DirectionLogitsTopK:
+        """The ``top_n`` largest and smallest folded-unembed logit weights. See the protocol."""
+        return DirectionLogitsTopK(**self._direction_logits(directions, int(top_n), center_vocab))
+
+    def _direction_logits(
+        self, directions: torch.Tensor, top_n: int | None, center_vocab: bool
+    ) -> dict[str, torch.Tensor]:
+        """The same arithmetic as the vLLM worker's, on the whole head as a single part."""
+        from interp_engine import folded_unembed as fu
+
+        weight: torch.Tensor = self.arch.lm_head.weight  # pyright: ignore[reportAssignmentType]
+        d_model = int(weight.shape[-1])
+        gain, centers = fu.probe_norm_gain(self.arch.final_norm, d_model)
+        rows = fu.checked_directions(directions, d_model)
+        if top_n is not None and top_n < 1:
+            raise ValueError(f"top_n must be at least 1, got {top_n}")
+        vocab = int(weight.shape[0])
+        with torch.no_grad():
+            part = fu.partial_logits(
+                fu.fold_directions(rows.to(weight.device), gain, centers), weight, [(0, vocab, 0)], top_n
+            )
+        return fu.merge_partial_logits([part], vocab, top_n, center_vocab)
 
     async def decode_residuals(self, residuals: torch.Tensor, *, detach: bool = True) -> torch.Tensor:
         """Decode residuals to logits with this model's own post-unembed arithmetic. See the protocol.

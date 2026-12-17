@@ -38,7 +38,14 @@ from interp_engine.protocol import InterpModel
 from interp_engine.sampling import RecommendedSampling, SamplingSettings
 
 if TYPE_CHECKING:
-    from interp_engine.api import DirectionSet, EngineDescription, ProjectedGeneration, ProjectionStep
+    from interp_engine.api import (
+        DirectionLogitsTopK,
+        DirectionSet,
+        EngineDescription,
+        FinalNormFold,
+        ProjectedGeneration,
+        ProjectionStep,
+    )
     from interp_engine.autograd_support import GradSupport
     from interp_engine.protocol import Point
     from interp_engine.residual_basis import ResidualBasis
@@ -448,6 +455,22 @@ class SyncModel:
     # --- lens ---------------------------------------------------------------
     def unembed_rows(self, token_ids: Sequence[int]) -> torch.Tensor:
         return self._runner.run(self._model.unembed_rows(token_ids), what="unembed_rows()")
+
+    def final_norm_fold(self) -> FinalNormFold:
+        return self._runner.run(self._model.final_norm_fold(), what="final_norm_fold()")
+
+    def direction_logits(self, directions: torch.Tensor, *, center_vocab: bool = False) -> torch.Tensor:
+        return self._runner.run(
+            self._model.direction_logits(directions, center_vocab=center_vocab), what="direction_logits()"
+        )
+
+    def direction_logits_topk(
+        self, directions: torch.Tensor, top_n: int, *, center_vocab: bool = False
+    ) -> DirectionLogitsTopK:
+        return self._runner.run(
+            self._model.direction_logits_topk(directions, top_n, center_vocab=center_vocab),
+            what="direction_logits_topk()",
+        )
 
     def decode_residuals(self, residuals: torch.Tensor, *, detach: bool = True) -> torch.Tensor:
         return self._runner.run(self._model.decode_residuals(residuals, detach=detach), what="decode_residuals()")

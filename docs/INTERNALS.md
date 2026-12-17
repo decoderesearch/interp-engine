@@ -52,6 +52,10 @@ files and why they are where they are.
 - `lens.py` — logit + Jacobian lens by calling the real `final_norm` + `lm_head`. Returns **raw**
   logits unless the caller passes a `softcap`. The vLLM path never returns raw logits (see [vLLM
   `compute_logits` is not a bare unembed](ARCHITECTURE_QUIRKS.md#vllm-compute_logits-is-not-a-bare-unembed)).
+- `folded_unembed.py` — what a direction does to the logits (`direction_logits`): the final norm's
+  gain, read off the norm's outputs and snapped to its weight, folded into the head. Both backends
+  run these functions, eager on the whole head and the vLLM worker on its vocab shard, so the two
+  agree by construction.
 - `steer.py` — steering, and the per-token generation stream. Each method's arithmetic is one
   `steer_delta` branch, which is what the vLLM worker's modifier computes too and what
   `tests/test_steer_math_parity.py` runs against it on CPU; `steer()` is the context both backends
