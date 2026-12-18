@@ -170,6 +170,7 @@ def capture(
     detach: bool = True,
     attention_mask: torch.Tensor | None = None,
     position_ids: torch.Tensor | None = None,
+    stop_early: bool = False,
 ) -> Cache:
     """Run a single forward pass, capturing the requested points into a :class:`Cache`.
 
@@ -189,6 +190,15 @@ def capture(
     ``detach=False`` to keep the autograd graph (the lens does this on residuals); it raises
     on vLLM, and on eager unless the model was built with ``requires_grad=True``.
 
+    ``stop_early=True`` ends the forward once the last requested point has been read, so the layers
+    after the deepest one, the final norm and the LM head never run. Every captured tensor is the
+    one a full pass gives, bit for bit (nothing after a point can change it); ``cache.output`` is
+    then ``None``, since no logits were computed. On a looped trunk the pass stops after the last
+    requested *visit*, not the first call of its module. It needs every point to come off a module
+    boundary, so it is refused with ``attn_probs`` (read off the model output) and ``attn_scores``.
+    Eager only: a vLLM backend computes the whole step for every request it batches, so there it is
+    ignored, and the cache is the full pass's.
+
     Not to be confused with :meth:`InterpModel.capture`, the async method this wraps on the
     non-eager arm: that one takes a single prompt and returns a plain dict without a batch axis.
     """
@@ -197,7 +207,13 @@ def capture(
             model, tokens, points, detach=detach, attention_mask=attention_mask, position_ids=position_ids
         )
     return _capture_eager(
-        model, tokens, points, detach=detach, attention_mask=attention_mask, position_ids=position_ids
+        model,
+        tokens,
+        points,
+        detach=detach,
+        attention_mask=attention_mask,
+        position_ids=position_ids,
+        stop_early=stop_early,
     )
 
 
@@ -209,12 +225,21 @@ def run_with_cache(
     detach: bool = True,
     attention_mask: torch.Tensor | None = None,
     position_ids: torch.Tensor | None = None,
+    stop_early: bool = False,
 ) -> Cache:
     """Alias of :func:`capture`, under the name TransformerLens users know.
 
     Same signature, same :class:`Cache`; kept so existing callers need no change.
     """
-    return capture(model, tokens, points, detach=detach, attention_mask=attention_mask, position_ids=position_ids)
+    return capture(
+        model,
+        tokens,
+        points,
+        detach=detach,
+        attention_mask=attention_mask,
+        position_ids=position_ids,
+        stop_early=stop_early,
+    )
 
 
 def position_ids_from_mask(attention_mask: torch.Tensor) -> torch.Tensor:
@@ -367,6 +392,10 @@ def _pad_rows(address: Address, rows: list[torch.Tensor], keep: torch.Tensor) ->
     return out
 
 
+class _StopForward(Exception):  # noqa: N818 - a control-flow signal, not an error
+    """Ends an eager forward once every requested point has been read (``capture(stop_early=True)``)."""
+
+
 def _capture_eager(
     model: EagerModel,
     tokens: TokensLike,
@@ -377,6 +406,7 @@ def _capture_eager(
     position_ids: torch.Tensor | None = None,
     use_cache: bool = False,
     past_key_values: Any = None,
+    stop_early: bool = False,
 ) -> Cache:
     """Capture in-process off the live module tree. See :func:`capture`.
 
@@ -413,6 +443,16 @@ def _capture_eager(
 
     if use_cache and (wants_attn or score_layers):
         raise ValueError("attn_probs and attn_scores are not read during a cached generation step.")
+    if stop_early and use_cache:
+        raise ValueError(
+            "stop_early ends the forward before the LM head, and a cached generation step needs its logits "
+            "and its grown KV cache."
+        )
+    if stop_early and (wants_attn or score_layers):
+        raise ValueError(
+            "stop_early needs every point read off a module boundary; attn_probs comes off the model's "
+            "output and attn_scores off a patched attention call, so capture them without stop_early."
+        )
     if wants_attn and not model.eager_attention:
         raise ValueError(
             "Capturing 'attn_probs' requires the model to be loaded with "
@@ -490,6 +530,8 @@ def _capture_eager(
             for key in keys:
                 scale = scales.get(key)
                 cache.tensors[key] = stored if scale is None else stored * scale
+            if stop_early and all(key in cache.tensors for key in hookable):
+                raise _StopForward
 
         return _reader
 
@@ -518,15 +560,21 @@ def _capture_eager(
         forward_ctx = torch.no_grad() if detach else torch.enable_grad()
         # Left out rather than passed as `None`, so a forward with no such argument never sees it.
         extra = {} if positions is None else {"position_ids": positions}
-        with forward_ctx:
-            output = model.hf_model(
-                input_ids,
-                attention_mask=mask,
-                output_attentions=wants_attn,
-                use_cache=use_cache,
-                **extra,
-                **({"past_key_values": past_key_values} if use_cache else {}),
-            )
+        output = None
+        try:
+            with forward_ctx:
+                output = model.hf_model(
+                    input_ids,
+                    attention_mask=mask,
+                    output_attentions=wants_attn,
+                    use_cache=use_cache,
+                    **extra,
+                    **({"past_key_values": past_key_values} if use_cache else {}),
+                )
+        except _StopForward:
+            # Raised by the reader of the last requested point (see `make_reader`): everything asked
+            # for is in `cache.tensors`, and nothing after it could change those values.
+            pass
         cache.output = output
         for layer, tensor in scores.items():
             cache.tensors[Address("attn_scores", layer)] = tensor

@@ -644,6 +644,15 @@ Do not read values at masked positions: eager computes them from pad tokens, and
 with zeros. On vLLM each row is a separate request, and `position_ids` is refused unless it equals
 those positions.
 
+`capture(..., stop_early=True)` on eager ends the forward once the last requested point is read:
+the layers after the deepest point, the final norm and the LM head never run, and every captured
+tensor is the full pass's bit for bit. Use it when you want activations and not logits (an SAE
+dashboard, a probe dataset): read at the middle layer of Llama-3.2-1B, a 32x128 batch takes 84 ms
+instead of 182 ms on an RTX 5090.
+`cache.output` is then `None`. On a looped trunk (Inkling 2) it stops after the last requested
+*visit*. It is refused with `attn_probs` and `attn_scores`, which are not read off a module
+boundary; vLLM ignores it, since a vLLM step computes the whole model for every request it batches.
+
 `load_model` on eager still returns a model whose *methods* are async, and calling one from sync code
 is the thing these functions save you from. When you want a method rather than a free function, wrap
 the model once:
