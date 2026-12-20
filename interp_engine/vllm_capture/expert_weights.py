@@ -41,7 +41,9 @@ def _nvfp4(
 ) -> torch.Tensor:
     """ModelOpt NVFP4 (Inkling 2): two e2m1 values a byte, one e4m3 scale per 16 along K, and a per-expert
     outer scale ``amax / denominator``. ``[n, N, K // 2]`` -> ``[n, N, K]``."""
-    from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import dequantize_to_dtype
+    from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import (  # pyright: ignore[reportMissingImports]
+        dequantize_to_dtype,
+    )
 
     outer = (amax.float() / denominator.float().reshape(())).reshape(-1)
     return torch.stack(
@@ -128,7 +130,9 @@ def _int_packed(
     """compressed-tensors ``pack-quantized`` (llm-compressor's W4A16 / W8A16, and most Hub "AWQ" repos made
     with it): ``bits``-wide ints packed into int32 along K, a scale per group (or channel), a packed zero
     point when asymmetric, and ``g_idx`` with group act-order. compressed-tensors' own unpacker."""
-    from compressed_tensors.compressors.pack_quantized.helpers import unpack_from_int32
+    from compressed_tensors.compressors.pack_quantized.helpers import (  # pyright: ignore[reportMissingImports]
+        unpack_from_int32,
+    )
 
     n, rows, words = weight_packed.shape
     cols = words * 32 // bits
@@ -180,7 +184,9 @@ def _awq(qweight: torch.Tensor, qzeros: torch.Tensor, scales: torch.Tensor) -> t
 
 def _nvfp4_global(packed: torch.Tensor, block_scale: torch.Tensor, global_scale: torch.Tensor) -> torch.Tensor:
     """NVFP4 stored one tensor per expert: e2m1 pairs, an e4m3 scale per 16, and one multiplier per expert."""
-    from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import dequantize_to_dtype
+    from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import (  # pyright: ignore[reportMissingImports]
+        dequantize_to_dtype,
+    )
 
     g = global_scale.float().reshape(-1)
     return torch.stack(

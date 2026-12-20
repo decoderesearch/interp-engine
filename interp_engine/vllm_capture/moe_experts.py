@@ -589,7 +589,9 @@ class FusedMoEAdapter(ExpertAdapter):
         return why
 
     def _activation(self) -> Any:
-        from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+        from vllm.model_executor.layers.fused_moe.activation import (  # pyright: ignore[reportMissingImports]
+            MoEActivation,
+        )
 
         act = self.runner.activation
         table = {
@@ -604,7 +606,9 @@ class FusedMoEAdapter(ExpertAdapter):
         return table[act]
 
     def _unquantized(self) -> bool:
-        from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import UnquantizedFusedMoEMethod
+        from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (  # pyright: ignore[reportMissingImports]
+            UnquantizedFusedMoEMethod,
+        )
 
         return isinstance(self.runner.routed_experts.quant_method, UnquantizedFusedMoEMethod)
 
@@ -650,7 +654,7 @@ class FusedMoEAdapter(ExpertAdapter):
         cfg = self.runner.moe_config
         if not self.parallel or not cfg.skip_final_all_reduce:
             return True
-        from vllm.distributed import get_tensor_model_parallel_rank
+        from vllm.distributed import get_tensor_model_parallel_rank  # pyright: ignore[reportMissingImports]
 
         return get_tensor_model_parallel_rank() == 0
 
@@ -760,7 +764,7 @@ class Inkling2Adapter(ExpertAdapter):
         return None if self.emulate_activation_quant else 16
 
     def route(self, x, router_logits):  # noqa: ANN001
-        from vllm.models.inkling2.nvidia.ops.moe_sm90 import select_experts
+        from vllm.models.inkling2.nvidia.ops.moe_sm90 import select_experts  # pyright: ignore[reportMissingImports]
 
         g = self.gate
         ids, weights, _ = select_experts(x.contiguous(), g.weight, g.bias, g.topk, g.route_scale, self.moe.all_experts)
@@ -770,14 +774,16 @@ class Inkling2Adapter(ExpertAdapter):
         """``x`` rounded through the kernels' own activation quantizer, back in bf16."""
         x = x.to(torch.bfloat16).contiguous()
         if self.experts.nvfp4:
-            from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import break_fp4_bytes
-            from vllm.models.inkling2.nvidia.ops.nvfp4 import nvfp4_quantize
+            from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import (  # pyright: ignore[reportMissingImports]
+                break_fp4_bytes,
+            )
+            from vllm.models.inkling2.nvidia.ops.nvfp4 import nvfp4_quantize  # pyright: ignore[reportMissingImports]
 
             values, scales, amax = nvfp4_quantize(x)
             e2m1 = break_fp4_bytes(values, torch.float32).view(x.shape[0], -1, 16)
             per_block = scales.float().view(x.shape[0], -1, 1) * (amax / 1536.0).view(-1, 1, 1)
             return (e2m1 * per_block).view_as(x).to(torch.bfloat16)
-        from vllm.models.inkling2.nvidia.ops.mxfp8 import mxfp8_quantize
+        from vllm.models.inkling2.nvidia.ops.mxfp8 import mxfp8_quantize  # pyright: ignore[reportMissingImports]
 
         values, scales = mxfp8_quantize(x)
         scale = torch.exp2(scales.float() - 127.0).view(x.shape[0], -1, 1)
@@ -1075,7 +1081,9 @@ def find_moe_block(layer: Any) -> tuple[Any, str]:
         cls = type(module).__name__
         if cls == "Inkling2MoE":
             return module, "inkling2"
-    from vllm.model_executor.layers.fused_moe.runner.moe_runner_interface import MoERunnerInterface
+    from vllm.model_executor.layers.fused_moe.runner.moe_runner_interface import (  # pyright: ignore[reportMissingImports]
+        MoERunnerInterface,
+    )
 
     for module in physical.modules():
         if isinstance(module, MoERunnerInterface):
@@ -1107,7 +1115,9 @@ def require(block: Any, kind: str, point: str) -> ExpertAdapter:
 
 def _is_transformers_runner(block: Any) -> bool:
     try:
-        from vllm.model_executor.models.transformers.moe import TransformersMoERunner
+        from vllm.model_executor.models.transformers.moe import (  # pyright: ignore[reportMissingImports]
+            TransformersMoERunner,
+        )
     except ImportError:  # pragma: no cover - vLLM without the Transformers backend
         return False
     return isinstance(block, TransformersMoERunner)
