@@ -650,6 +650,7 @@ def _capture_eager(
         cache.tensors[key] = flat
 
     if wants_attn:
+        assert output is not None  # stop_early, the one way to skip the forward's end, refuses attn_probs
         attentions = output.attentions  # one [batch, n_heads, q, k] per softmax-attention layer
         for address in addresses:
             if address.name == "attn_probs":
