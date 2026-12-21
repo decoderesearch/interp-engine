@@ -84,6 +84,11 @@ class ExpertDecomposition:
     acts: torch.Tensor  # [T, k, d_expert]
     gate: torch.Tensor | None = None  # [T, k, d_expert], the gate projection; None unless asked for
     up: torch.Tensor | None = None  # [T, k, d_expert], the up projection; None unless asked for
+    #: The block's ``output_scale``. ``weights`` stay the router's, which :meth:`ExpertAdapter.recombine`
+    #: and a steer multiply by it after the sum; the ``expert_weights`` point carries it folded in, so
+    #: it is what each slot's output is scaled by, as the eager engine reads it off an HF router that
+    #: folds ``routed_scaling_factor`` (DeepSeek-V2/V3, 2.5 on V3) into its weights.
+    scale: float = 1.0
 
     def point(self, name: str) -> torch.Tensor:
         if name in EXPERT_PRE_POINTS:
@@ -91,7 +96,9 @@ class ExpertDecomposition:
             if value is None:
                 raise RuntimeError(f"{name} was not rebuilt in this decomposition (decompose(..., pre=True))")
             return value
-        return {"expert_act": self.acts, "expert_indices": self.indices, "expert_weights": self.weights}[name]
+        if name == "expert_weights":
+            return self.weights * self.scale if self.scale != 1.0 else self.weights
+        return {"expert_act": self.acts, "expert_indices": self.indices}[name]
 
     @property
     def has_acts(self) -> bool:
@@ -111,7 +118,12 @@ class ExpertDecomposition:
         """Token rows ``start:end`` of every tensor."""
         cut = lambda t: None if t is None else t[start:end]  # noqa: E731
         return ExpertDecomposition(
-            self.indices[start:end], self.weights[start:end], self.acts[start:end], cut(self.gate), cut(self.up)
+            self.indices[start:end],
+            self.weights[start:end],
+            self.acts[start:end],
+            cut(self.gate),
+            cut(self.up),
+            self.scale,
         )
 
 
@@ -412,7 +424,9 @@ class ExpertAdapter:
         if not (acts or pre) or self.act_refusal() is not None:
             # Routing only: the routing points need nothing more, and a refused ``expert_act`` was
             # refused at registration.
-            return ExpertDecomposition(indices=ids, weights=weights, acts=x.new_empty(*ids.shape, 0))
+            return ExpertDecomposition(
+                indices=ids, weights=weights, acts=x.new_empty(*ids.shape, 0), scale=self.output_scale
+            )
         T, k = ids.shape
         gate_up = torch.zeros(T * k, 2 * self.d_expert, dtype=x.dtype, device=x.device) if pre else None
         # Measured on an RTX 5090 (64 experts, d_model 2048): the padded bmm wins on decode and small
@@ -428,7 +442,7 @@ class ExpertAdapter:
             gate_up = full.view(T * k, -1).to(x.dtype)
         else:
             out = _per_expert(x, ids, self.d_expert, self.act, torch.float32)
-        decomp = ExpertDecomposition(indices=ids, weights=weights, acts=out.to(x.dtype))
+        decomp = ExpertDecomposition(indices=ids, weights=weights, acts=out.to(x.dtype), scale=self.output_scale)
         if gate_up is not None:
             gate, up = self.split(gate_up.view(T, k, -1))
             decomp.gate, decomp.up = gate.contiguous(), up.contiguous()

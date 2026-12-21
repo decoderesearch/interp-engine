@@ -186,6 +186,109 @@ def test_vllm_expert_neurons_match_transformers(kind: str, tmp_path, monkeypatch
         )
 
 
+def _write_tiny_deepseek_v3(path) -> None:  # noqa: ANN001
+    """A tiny random DeepSeek-V3: sigmoid scoring, grouped top-k, a correction bias, and
+    ``routed_scaling_factor`` 2.5, which vLLM applies after the experts' weighted sum and transformers
+    folds into the routing weights. MLA keeps its real 512-wide latent and 64-wide rope, which vLLM's
+    MLA kernels expect."""
+    import transformers
+
+    cfg = transformers.DeepseekV3Config(
+        vocab_size=102400,
+        hidden_size=256,
+        intermediate_size=512,
+        moe_intermediate_size=128,
+        num_hidden_layers=2,
+        first_k_dense_replace=1,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        n_routed_experts=16,
+        n_shared_experts=1,
+        num_experts_per_tok=4,
+        n_group=4,
+        topk_group=2,
+        routed_scaling_factor=2.5,
+        topk_method="noaux_tc",
+        scoring_func="sigmoid",
+        norm_topk_prob=True,
+        kv_lora_rank=512,
+        q_lora_rank=None,
+        qk_rope_head_dim=64,
+        qk_nope_head_dim=128,
+        v_head_dim=128,
+        max_position_embeddings=512,
+        rope_scaling=None,
+        tie_word_embeddings=False,
+    )
+    model = transformers.DeepseekV3ForCausalLM(cfg)
+    gen = torch.Generator().manual_seed(0)
+    with torch.no_grad():
+        for name, t in [*model.named_parameters(), *model.named_buffers()]:
+            if name.endswith("e_score_correction_bias"):
+                t.copy_(torch.randn(t.shape, generator=gen) * 0.5)
+            elif t.ndim >= 2:
+                t.normal_(0, 0.05, generator=gen)
+    model.save_pretrained(path)
+    transformers.AutoTokenizer.from_pretrained("deepseek-ai/DeepSeek-V2-Lite").save_pretrained(path)
+
+
+def test_expert_weights_carry_deepseek_routed_scaling_factor(tmp_path, monkeypatch) -> None:  # noqa: ANN001
+    """``expert_weights`` is what each expert's output is weighted by. On DeepSeek-V3 that includes
+    ``routed_scaling_factor``: transformers folds it into the router's weights, while vLLM multiplies
+    the summed output by it, so a capture of the router's weights alone reads 1 / 2.5 of the eager
+    backend's. Compared slot by slot on the tokens both engines route alike."""
+    import transformers
+
+    from interp_engine import capture, load_model
+    from interp_engine.sync import sync_model
+
+    _write_tiny_deepseek_v3(tmp_path)
+    tokens = list(transformers.AutoTokenizer.from_pretrained(tmp_path)(PROMPT)["input_ids"])
+    layer = 1
+    names = ("expert_indices", "expert_weights", "expert_act")
+
+    eager = load_model(str(tmp_path), backend="eager", device="cuda", dtype="float32", attn_implementation="eager")
+    got = capture(eager, torch.tensor([tokens], device="cuda"), [(n, layer) for n in names])
+    want = {n: got.get(n, layer)[0].float().cpu() for n in names}
+    del eager, got
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    tiles = tmp_path / "moe_tiles"
+    _small_moe_tiles(tiles, n_experts=16, d_expert=128, dtype=None)
+    monkeypatch.setenv("VLLM_TUNED_CONFIG_FOLDER", str(tiles))
+    model = sync_model(
+        load_model(str(tmp_path), backend="vllm", dtype="bfloat16", max_model_len=256, gpu_memory_utilization=0.25)
+    )
+    try:
+        out = {str(k): v.float().cpu() for k, v in model.capture(tokens, [f"{n}.{layer}" for n in names]).items()}
+    finally:
+        model.shutdown()
+        del model
+        gc.collect()
+        torch.cuda.empty_cache()
+
+    k = want["expert_indices"].shape[-1]
+    idx = want["expert_indices"].long().reshape(-1, k)
+    vidx = out[f"expert_indices.{layer}"].long().reshape(-1, k)
+    same = (idx.sort(-1).values == vidx.sort(-1).values).all(-1)
+    assert float(same.float().mean()) >= 0.75, f"only {float(same.float().mean()):.0%} of tokens routed alike"
+    by_eager, by_vllm = idx.argsort(-1), vidx.argsort(-1)
+
+    def aligned(t: torch.Tensor, order: torch.Tensor) -> torch.Tensor:
+        t = t.reshape(len(same), k, -1)
+        return t.gather(1, order[..., None].expand_as(t))[same]
+
+    w_eager, w_vllm = aligned(want["expert_weights"], by_eager), aligned(out[f"expert_weights.{layer}"], by_vllm)
+    ratio = float((w_vllm.sum() / w_eager.sum()).item())
+    assert abs(ratio - 1) < 0.02, f"vLLM expert_weights are {ratio:.3f}x the eager backend's"
+    rel = float(((w_vllm - w_eager).abs() / w_eager.abs().clamp_min(1e-6)).median())
+    assert rel < 0.02, f"expert_weights median relative error {rel:.3f}"
+    a, b = aligned(out[f"expert_act.{layer}"], by_vllm), aligned(want["expert_act"], by_eager)
+    cos = float((a.flatten() @ b.flatten()) / (a.norm() * b.norm()))
+    assert cos > 0.99, f"expert_act cosine {cos:.4f}"
+
+
 def _scale_w2_column(worker, layer: int, expert: int, unit: int, factor: float) -> None:  # noqa: ANN001
     """Multiply column ``unit`` of expert ``expert``'s down projection by ``factor``: the weight edit a
     neuron steer by ``factor`` is equivalent to."""
