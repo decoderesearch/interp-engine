@@ -1553,7 +1553,11 @@ def _wrap_expert_block(
 
     def _before(named: dict[str, _Site] | None, wsite: _ExpertWriteSite | None, args: tuple, kwargs: dict) -> None:
         # Decided here, when the break runs (at replay, for a captured graph), not when it is recorded.
-        named = _gated_reads(named, worker)
+        # A step that writes at this block keeps its reads: the write is worked out on their rebuild and
+        # updates them (_expert_write_before). Without them a steered Inkling decode drifted from the
+        # hooked engine's by ~8% at the last layer.
+        if wsite is None or not wsite.active:
+            named = _gated_reads(named, worker)
         if not named and (wsite is None or not wsite.active):
             if wsite is not None:
                 wsite.pending = None  # the break after the block adds nothing this step
