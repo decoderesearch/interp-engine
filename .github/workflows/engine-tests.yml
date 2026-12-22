@@ -83,7 +83,11 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v5
         with:
-          enable-cache: true
+          # No uv cache, here or in the other jobs. Its key hashes pyproject.toml and uv.lock, which
+          # every release rewrites, so it missed on nearly every run; a miss ends the job compressing
+          # ~4 GB of wheels (10 minutes on the GPU runner); and it counts against the repo's 10 GB
+          # Actions cache, where it pushed the HF weights out. A cold install takes under a minute.
+          enable-cache: false
       - name: Set up venv (engine + dev tooling + TransformerLens for the parity gate + the server)
         run: |
           uv venv --python 3.12 .venv-ci
@@ -101,16 +105,18 @@ jobs:
         # becomes reportMissingImports (and a pile of follow-on false positives).
         # Locally: `uv run pyright` or `make check-type` after `uv sync --extra dev`.
         run: .venv-ci/bin/pyright --pythonpath .venv-ci/bin/python
-      - name: Cache HF weights (gpt2 + gemma-3-270m-it + Qwen3.5-0.8B, ~3GB)
-        uses: actions/cache@v4
+      - name: Restore HF weights (gpt2 + gemma-3-270m-it + Qwen3.5-0.8B, ~3GB)
+        id: hf-cache
+        uses: actions/cache/restore@v4
         with:
           path: ~/.cache/huggingface/hub
           # Keyed on both files that can name a model — the spec table and the expectations
           # rows, which may carry an hfId of their own — so editing either invalidates it.
-          # Shared with the gpu job: whichever finishes first saves, the other restores.
-          key: hf-engine-${{ hashFiles('tests/harness.py', 'tests/model_expectations.yaml') }}
+          # Its own key: it used to share one with the gpu job, so this job restored ~10 GB of
+          # GPU-test weights it never reads, and a miss was saved by whichever job finished first.
+          key: hf-cpu-${{ hashFiles('tests/harness.py', 'tests/model_expectations.yaml') }}
           restore-keys: |
-            hf-engine-
+            hf-cpu-
       - name: Check the reference backend imports (parity must not silently skip)
         # `[parity]` deliberately omits torchvision (only TL 3's multimodal bridges want it), so
         # prove the import works here rather than discovering it as a skipped golden gate.
@@ -128,6 +134,14 @@ jobs:
           HF_HUB_OFFLINE: '0'
           TRANSFORMERS_OFFLINE: '0'
         run: .venv-ci/bin/python -m pytest tests -m "not gpu and not xl" -q
+      - name: Save HF weights
+        # Only from main, and only on a miss. A pull request reads main's copy; one saved for its own
+        # branch would be a second copy of the same weights, evicting main's from the 10 GB budget.
+        if: github.ref == 'refs/heads/main' && steps.hf-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/huggingface/hub
+          key: ${{ steps.hf-cache.outputs.cache-primary-key }}
 
   floor:
     # Config arithmetic against the oldest supported transformers. No weights and no network, so this
@@ -138,7 +152,7 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v5
         with:
-          enable-cache: true
+          enable-cache: false  # see the cpu job
       - name: Set up venv at the declared floor
         # The version is written out rather than derived from pyproject.toml: if an edit raises the
         # floor, this line should show up in that diff and be part of the same decision.
@@ -170,15 +184,24 @@ jobs:
     # evaluated before a job's environment is resolved, so an environment-scoped variable reads as
     # empty and falls back to the default. Renamed from INFERENCE_GPU_RUNS_ON, which it shared with
     # the Neuronpedia monorepo's GPU workflows while the engine lived there.
+    name: gpu (${{ matrix.shard }}/3)
     runs-on: ${{ vars.ENGINE_GPU_RUNS_ON || 'machine/gpu=l4' }}
+    # Three runners in parallel, split by test file (.github/scripts/gpu_shards.py). Each pays the
+    # ~3 minutes of setup again, so the minutes billed go up a little while the wait drops to the
+    # slowest shard. fail-fast off: a red shard should not cancel the others' results.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     # Managed GPU runners bill per minute. The small-model suite is a few minutes including
     # downloads, so cap well above that and pay minutes rather than GitHub's 6-hour default.
     # Raised from 30 with the vLLM extra: installing that wheel and booting three EngineCores (a boot
     # is ~a minute, and test_vllm_graphs_on_gpu.py pays for graph capture) puts this closer to
     # inference-gpu-tests.yml, which caps at 45 for the same reason -- a wedged EngineCore hangs a test
     # rather than failing it. Raised to 55 for tests/test_inkling_gpu.py[tiny]: about three minutes
-    # on an L4 for seven more engine boots.
-    timeout-minutes: 55
+    # on an L4 for seven more engine boots. Cut to 35 when the suite was split three ways: the
+    # whole tier took ~38 minutes on an L4, so one shard should take 15-20.
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
       - name: GPU sanity (driver present)
@@ -186,19 +209,19 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v5
         with:
-          enable-cache: true
+          enable-cache: false  # see the cpu job
       - name: Set up venv (engine + dev tooling + the vLLM backend)
         run: |
           uv venv --python 3.12 .venv-ci
           uv pip install --python .venv-ci -e '.[dev,parity,vllm]'
-      - name: Cache HF weights (same three models as the cpu job)
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/huggingface/hub
-          key: hf-engine-${{ hashFiles('tests/harness.py', 'tests/model_expectations.yaml') }}
-          restore-keys: |
-            hf-engine-
-      - name: Run GPU suite (the three small models on CUDA/bf16 + the vLLM backend + tiny Inkling 2; xl excluded)
+      - name: Check the shard lists
+        run: .venv-ci/bin/python .github/scripts/gpu_shards.py check
+      # No HF weights cache on this job. The weights its tests download come to ~17 GB across the
+      # three shards (1.7, 5.5 and 9.4 GB, measured cold), against a 10 GB cache for the whole repo,
+      # so caching them only evicted the cpu job's cache and its own. Each shard downloads what it
+      # needs from the Hub instead, which it was already asking for metadata (HF_HUB_OFFLINE=0), so
+      # this adds no new way to fail.
+      - name: Run GPU suite, this shard (the three small models on CUDA/bf16 + the vLLM backend + tiny Inkling 2; xl excluded)
         # tests/test_inkling_gpu.py[tiny] needs no weights download: tests/tiny_inkling.py builds a
         # ~325 MB random checkpoint in Inkling-2-Mini's own NVFP4 / MXFP8 format from its config,
         # tokenizer and safetensors header (a few MB from the Hub), so the looped trunk and the
@@ -222,4 +245,7 @@ jobs:
           # has to fit beside the first), but an L4 is 24GB and shared, so do not leave the 0.9 default
           # in reach of anything that forgets.
           VLLM_GPU_MEMORY_UTILIZATION: '0.5'
-        run: .venv-ci/bin/python -m pytest tests -m "gpu and not xl" -q
+        # --durations=25 is there to rebalance the shards by: move a file when one shard runs long.
+        run: |
+          .venv-ci/bin/python -m pytest $(.venv-ci/bin/python .github/scripts/gpu_shards.py args ${{ matrix.shard }}) \
+            -m "gpu and not xl" -q --durations=25
