@@ -7,7 +7,8 @@ steering endpoint relies on: the prompt messages it already holds, plus whatever
 
 from __future__ import annotations
 
-from interp_engine import ChatTurn, compose_assistant_turns, strip_wire_reasoning
+from interp_engine import ChatTurn, chat_compose, compose_assistant_turns, strip_wire_reasoning
+from interp_engine.tokenize import TurnMarkers
 
 PLAIN_VOCAB = ["<|im_end|>", "<|eot_id|>"]
 THINK_VOCAB = ["<think>", "</think>", "<|im_end|>"]
@@ -151,3 +152,92 @@ def test_strip_of_reasoning_only_content_is_empty():
 
 def test_strip_leaves_content_without_reasoning_untouched():
     assert strip_wire_reasoning("Paris.") == "Paris."
+
+
+# --- message parts -----------------------------------------------------------
+# A template that writes each part of a reply as its own wrapped message, with reasoning opened by
+# a token of its own and closed by the message footer. The markers stand in for what
+# ``learn_turn_markers`` reads off such a template (Inkling's, in the real-tokenizer test).
+PART_MARKERS = TurnMarkers(
+    header=frozenset({"<|message_model|>", "<|message_user|>", "<|content_text|>"}),
+    footer=frozenset({"<|end_message|>", "<|content_model_end_sampling|>"}),
+    reasoning_open=frozenset({"<|content_thinking|>"}),
+)
+PART_PROMPT = "<|message_user|><|content_text|>What is 2+2?<|end_message|>"
+
+
+def _compose_parts(monkeypatch, output: str, prompt: str = PART_PROMPT, markers: TurnMarkers = PART_MARKERS):
+    tok = StubTokenizer(sorted(markers.header | markers.footer | markers.reasoning_open | markers.reasoning_close))
+    monkeypatch.setattr(chat_compose, "learn_turn_markers", lambda _tok: markers)
+    return compose_assistant_turns(output, tok, prompt=prompt)
+
+
+def test_message_parts_fold_thinking_into_one_message(monkeypatch):
+    output = (
+        "<|message_model|><|content_thinking|>Two plus two.<|end_message|>"
+        "<|message_model|><|content_text|>4<|end_message|><|content_model_end_sampling|>"
+    )
+    assert _compose_parts(monkeypatch, output) == [ChatTurn("assistant", "<think>Two plus two.</think>4")]
+
+
+def test_message_parts_answer_only(monkeypatch):
+    output = "<|message_model|><|content_text|>4<|end_message|><|content_model_end_sampling|>"
+    assert _compose_parts(monkeypatch, output) == [ChatTurn("assistant", "4")]
+
+
+def test_message_parts_cut_off_mid_thinking_streams_as_thinking(monkeypatch):
+    output = "<|message_model|><|content_thinking|>Two plus"
+    assert _compose_parts(monkeypatch, output) == [ChatTurn("assistant", "<think>Two plus</think>")]
+
+
+def test_message_parts_drop_a_trailing_marker_fragment(monkeypatch):
+    output = "<|message_model|><|content_thinking|>Two plus two.<|end_message|><|message_"
+    assert _compose_parts(monkeypatch, output) == [ChatTurn("assistant", "<think>Two plus two.</think>")]
+
+
+def test_message_parts_with_no_content_yet_yield_no_turns(monkeypatch):
+    assert _compose_parts(monkeypatch, "") == []
+    assert _compose_parts(monkeypatch, "<|message_model|><|content_thinking|>") == []
+
+
+def test_message_parts_stop_at_another_roles_message(monkeypatch):
+    output = (
+        "<|message_model|><|content_text|>4<|end_message|><|content_model_end_sampling|>"
+        "<|message_user|><|content_text|>And 3+3?<|end_message|>"
+    )
+    assert _compose_parts(monkeypatch, output) == [ChatTurn("assistant", "4")]
+
+
+def test_message_parts_continue_a_message_the_prompt_opened(monkeypatch):
+    """A scaffold that already wrote the role header: the reply's first part names only its content."""
+    prompt = PART_PROMPT + "<|message_model|>"
+    output = "<|content_thinking|>Two plus two.<|end_message|><|message_model|><|content_text|>4<|end_message|>"
+    assert _compose_parts(monkeypatch, output, prompt=prompt) == [
+        ChatTurn("assistant", "<think>Two plus two.</think>4")
+    ]
+
+
+def test_message_parts_reasoning_opened_by_the_prompt(monkeypatch):
+    prompt = PART_PROMPT + "<|message_model|><|content_thinking|>"
+    output = "Two plus two.<|end_message|><|message_model|><|content_text|>4<|end_message|>"
+    assert _compose_parts(monkeypatch, output, prompt=prompt) == [
+        ChatTurn("assistant", "<think>Two plus two.</think>4")
+    ]
+
+
+def test_message_parts_strip_back_to_the_answer_for_a_follow_up(monkeypatch):
+    output = "<|message_model|><|content_thinking|>Two plus two.<|end_message|><|message_model|><|content_text|>4<|end_message|>"
+    (turn,) = _compose_parts(monkeypatch, output)
+    assert strip_wire_reasoning(turn.content) == "4"
+
+
+def test_reasoning_with_its_own_close_token_stays_on_the_plain_path(monkeypatch):
+    """A template like Gemma 4's closes reasoning with a token of its own: one message, unchanged."""
+    markers = TurnMarkers(
+        header=frozenset({"<|turn>"}),
+        footer=frozenset({"<turn|>"}),
+        reasoning_open=frozenset({"<|channel>"}),
+        reasoning_close=frozenset({"<channel|>"}),
+    )
+    output = "<|channel>thought<channel|>4"
+    assert _compose_parts(monkeypatch, output, prompt="", markers=markers) == [ChatTurn("assistant", output)]

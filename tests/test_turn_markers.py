@@ -121,6 +121,24 @@ def test_inkling_wrappers_are_scaffolding_and_its_thinking_is_its_own_channel() 
     assert {c for t, s, c in think if s == "content"} == {"analysis", "final"}
 
 
+def test_inkling_replies_compose_to_one_message_without_wrappers() -> None:
+    """Its thinking part and answer part fold into ``<think>...</think>answer``, with no wrapper
+    tokens left, and a follow-up re-renders only the answer."""
+    from interp_engine import compose_assistant_turns, strip_wire_reasoning
+
+    tok = _tokenizer("thinkingmachines/Inkling-2-Mini")
+    prompt = _render(tok, USER, add_generation_prompt=True)
+    full = _render(tok, [*USER, {"role": "assistant", "content": ANSWER, "reasoning_content": REASONING}])
+    (turn,) = compose_assistant_turns(full[len(prompt) :], tok, prompt=prompt)
+    assert turn.content == f"<think>{REASONING}</think>{ANSWER}"
+    follow = _render(
+        tok,
+        [*USER, {"role": "assistant", "content": strip_wire_reasoning(turn.content)}, NEXT_USER],
+        add_generation_prompt=True,
+    )
+    assert "<think>" not in follow and follow.count("<|content_model_end_sampling|>") == 1
+
+
 def test_a_reasoning_tag_model_still_reads_its_tags() -> None:
     tok = _tokenizer("Qwen/Qwen3.6-27B")
     markers = learn_turn_markers(tok)

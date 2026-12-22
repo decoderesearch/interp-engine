@@ -7,7 +7,8 @@ reads the generated text alone. That avoids re-tokenizing the whole transcript o
 streaming frame, and avoids needing a parser per chat format for the prompt scaffold.
 
 Reasoning is normalized to ``<think>...</think>`` inside the assistant message whatever
-delimiters the model used, so harmony and reasoning-tag families reach the client in one shape.
+delimiters the model used, so harmony, reasoning-tag and message-part families reach the client in
+one shape.
 
 Marker tables live in ``chat_conventions``; nothing here keys off a model name.
 """
@@ -30,6 +31,7 @@ from interp_engine.chat_conventions import (
     detect_reasoning_tags,
     is_harmony,
 )
+from interp_engine.tokenize import TurnMarkers, learn_turn_markers
 
 # The delimiters the client renders reasoning from, independent of what the model emits.
 WIRE_REASONING = ReasoningTags(open="<think>", close="</think>")
@@ -60,6 +62,11 @@ def compose_assistant_turns(output: str, tokenizer: Any, *, prompt: str = "") ->
     if is_harmony(vocab):
         return _harmony_turns(output)
     reasoning = detect_reasoning_tags(vocab)
+    if reasoning is None and tokenizer is not None:
+        markers = learn_turn_markers(tokenizer)
+        if _writes_message_parts(markers):
+            assert markers is not None
+            return _message_part_turns(output, markers, prompt=prompt)
     return _plain_turns(output, reasoning=reasoning, reopen_reasoning=_prompt_opened_reasoning(prompt, reasoning))
 
 
@@ -139,6 +146,112 @@ def _plain_turns(output: str, *, reasoning: ReasoningTags | None, reopen_reasoni
         content = content.replace(reasoning.open, WIRE_REASONING.open).replace(reasoning.close, WIRE_REASONING.close)
     content = content.strip()
     return [ChatTurn("assistant", content)] if content else []
+
+
+def _writes_message_parts(markers: TurnMarkers | None) -> bool:
+    """Whether a template writes each part of a reply as its own wrapped message.
+
+    Read off the markers its own template taught (:func:`~interp_engine.tokenize.learn_turn_markers`):
+    reasoning opened by a token of its own and closed only by the message footer, so the answer
+    that follows is a second message, as in
+    ``<|message_model|><|content_thinking|>...<|end_message|><|message_model|><|content_text|>...``.
+    A template whose reasoning has its own close token (Gemma 4's ``<channel|>``) keeps one message
+    and is left to the plain path.
+    """
+    return markers is not None and bool(markers.reasoning_open) and not markers.reasoning_close
+
+
+def _message_part_turns(output: str, markers: TurnMarkers, *, prompt: str) -> list[ChatTurn]:
+    """One assistant message from a generation written as message parts.
+
+    The template's own header / footer tokens delimit the parts; a part opened by a reasoning
+    marker is thinking, any other is answer. Every wrapper token is dropped from the text. A
+    part's first header is its role header, so the reply ends at a part whose first header differs
+    from the reply's own (the model running on into a user turn), or at a turn-end token.
+
+    Thinking with no answer yet comes back as a closed ``<think>`` block, as harmony's does, so a
+    reply cut off mid-thought by the token limit still renders as thinking. A trailing fragment of
+    a marker (text cut mid-token) is dropped rather than shown.
+    """
+    wrappers = markers.header | markers.footer | markers.reasoning_open
+    tail = _after_last(prompt, markers.footer | TURN_END_TOKENS)
+    opener = _first_marker(tail, markers.header)
+    in_reasoning = _first_marker(tail, markers.reasoning_open) is not None
+
+    thinking: list[str] = []
+    answer: list[str] = []
+    # The role header of the part being read. The first part continues the scaffold's message
+    # when the prompt already opened it.
+    part_open: str | None = opener
+    text = ""
+
+    def flush() -> None:
+        nonlocal text
+        body = text.strip()
+        if body:
+            (thinking if in_reasoning else answer).append(body)
+        text = ""
+
+    pattern = "(" + "|".join(re.escape(m) for m in sorted(wrappers | TURN_END_TOKENS, key=len, reverse=True)) + ")"
+    for piece in re.split(pattern, _drop_marker_fragment(output, wrappers)):
+        if not piece:
+            continue
+        if piece in markers.footer or piece in TURN_END_TOKENS:
+            flush()
+            in_reasoning = False
+            part_open = None
+            if piece in TURN_END_TOKENS and piece not in markers.footer:
+                break
+            continue
+        if piece in markers.reasoning_open:
+            flush()
+            in_reasoning = True
+            continue
+        if piece in markers.header:
+            if part_open is None and not text.strip():
+                # A part's first header names who writes it: another role means the reply is over.
+                if opener is None:
+                    opener = piece
+                elif piece != opener:
+                    break
+                part_open = piece
+            continue
+        text += piece
+    flush()
+
+    body = "\n\n".join(answer)
+    if thinking:
+        body = f"{WIRE_REASONING.open}{chr(10).join(thinking)}{WIRE_REASONING.close}{body}"
+    return [ChatTurn("assistant", body)] if body else []
+
+
+def _after_last(text: str, markers: Collection[str]) -> str:
+    """``text`` after the last of ``markers``, or all of it when none occurs."""
+    cut = -1
+    for marker in markers:
+        found = text.rfind(marker)
+        if found != -1:
+            cut = max(cut, found + len(marker))
+    return text if cut == -1 else text[cut:]
+
+
+def _first_marker(text: str, markers: Collection[str]) -> str | None:
+    """The earliest of ``markers`` in ``text``, or None."""
+    best: tuple[int, str] | None = None
+    for marker in markers:
+        found = text.find(marker)
+        if found != -1 and (best is None or found < best[0]):
+            best = (found, marker)
+    return best[1] if best else None
+
+
+def _drop_marker_fragment(text: str, markers: Collection[str]) -> str:
+    """``text`` without a trailing partial marker (``<|message_`` from a cut-off decode)."""
+    for size in range(min(len(text), max((len(m) for m in markers), default=0)), 0, -1):
+        tail = text[-size:]
+        if any(m.startswith(tail) and m != tail for m in markers):
+            return text[:-size]
+    return text
 
 
 def _prompt_opened_reasoning(prompt: str, reasoning: ReasoningTags | None) -> bool:
