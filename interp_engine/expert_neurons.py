@@ -24,7 +24,7 @@ A dashboard that wants one flat neuron index per layer uses ``expert * d_expert 
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import Any
 
@@ -413,11 +413,12 @@ EAGER_REBUILT_EXPERT_POINTS = frozenset({"expert_act", "expert_gate", "expert_up
 
 @contextmanager
 def eager_expert_points(
-    model: Any, addresses: Sequence[Address], *, detach: bool = True
+    model: Any, addresses: Sequence[Address], *, detach: bool = True, on_read: Callable[[], None] | None = None
 ) -> Iterator[dict[Address, torch.Tensor]]:
     """:func:`eager_expert_acts` for any of ``expert_act`` / ``expert_gate`` / ``expert_up``: yields
     ``{address: [tokens, top_k, d_expert]}``. The gate and up come from the same GEMM the activation is
-    computed from, run once per layer whichever of the three are asked for."""
+    computed from, run once per layer whichever of the three are asked for. ``on_read`` is called each time
+    a layer's points are stored, and may raise to end the forward."""
     store: dict[Address, torch.Tensor] = {}
     wanted: dict[int, set[str]] = {}
     for a in addresses:
@@ -446,6 +447,8 @@ def eager_expert_points(
                 got["expert_gate"], got["expert_up"] = hf_experts_gate_up(experts, x, idx)
             for n in names:
                 store[Address(n, layer)] = got[n].detach().clone() if detach else got[n]
+            if on_read is not None:
+                on_read()
 
         handles.append(experts.register_forward_pre_hook(_pre, with_kwargs=True))
     try:
