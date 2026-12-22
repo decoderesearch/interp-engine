@@ -24,8 +24,10 @@ download -- fails instead of skipping, so a job can't report green having exerci
 
 from __future__ import annotations
 
+import asyncio
 import gc
 import os
+from collections.abc import Awaitable
 from dataclasses import dataclass
 from typing import Any, NoReturn
 
@@ -172,6 +174,33 @@ def unavailable(msg: str, *, required: bool = False) -> NoReturn:
     if required:
         pytest.fail(msg)
     pytest.skip(msg)
+
+
+# --- batching ---------------------------------------------------------------
+
+
+async def run_in_one_step(model: Any, *calls: Awaitable[Any]) -> list[Any]:
+    """Run capture or generation calls on a started vLLM model so their prompts share one engine step.
+
+    Two gathered requests share a step only if the scheduler happens to see both at once; a steered one
+    makes an extra worker call first and loses that race nearly every time. This queues them, in order,
+    on a paused scheduler. A kernel that rounds with the row count then gives the same rows every run.
+    """
+    engine = model.engine
+    await engine.pause_generation(mode="keep", clear_cache=False)
+    tasks: list[asyncio.Future[Any]] = []
+    try:
+        for call in calls:
+            waiting = len(engine.output_processor.request_states)
+            task = asyncio.ensure_future(call)
+            tasks.append(task)
+            async with asyncio.timeout(60):
+                while len(engine.output_processor.request_states) <= waiting and not task.done():
+                    await asyncio.sleep(0.005)
+        await asyncio.sleep(0.05)  # the last request is still on its way to the engine process
+    finally:
+        await engine.resume_generation()
+    return await asyncio.gather(*tasks)
 
 
 # --- model loading ----------------------------------------------------------

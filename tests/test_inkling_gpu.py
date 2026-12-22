@@ -30,11 +30,10 @@ the real checkpoint): its eager reference dequantizes the experts to about 53 GB
 from __future__ import annotations
 
 import gc
-import warnings
 
 import pytest
 import torch
-from harness import require_vllm
+from harness import require_vllm, run_in_one_step
 
 require_vllm()
 
@@ -92,57 +91,6 @@ def _hooked(checkpoint):  # noqa: ANN001, ANN202
         return sync_model(load_model(path, backend="vllm", enforce_eager=True, **kw))
     except Exception as exc:  # noqa: BLE001 - the real weights / VRAM may be unavailable
         pytest.skip(f"{REAL} did not load: {type(exc).__name__}: {str(exc)[:200]}")
-
-
-# Off the padded step, the hooked and static prefill round differently by up to this much (Inkling's
-# prefill is not batch-invariant, vllm-project/vllm#75497): 3.5-10.4% on ``resid_post`` on the tiny
-# checkpoint on an RTX 5090, most at the coda.
-LOOSE = 1e-1
-LOOSE_CODA = 1.5e-1
-
-
-def _loose(address) -> float:  # noqa: ANN001
-    return LOOSE_CODA if address.layer == 47 else LOOSE
-
-
-def _padded_reference(model, tokens, filler, points, filler_points, steer=None, tries=10):  # noqa: ANN001, ANN202
-    """The hooked engine's rows for ``tokens`` with ``filler`` in the same step: ``(rows, padded, alone)``.
-
-    The filler fills the step to a captured row count, the count static runs the prompt at, so the
-    two engines see the same GEMM shapes and agree bit for bit. Whether the filler shares the step
-    is the scheduler's call, so this retries until the prompt's ``resid_post`` rows differ from a
-    run of the prompt alone, the sign that it did. The filler carries the same steer: a steered and
-    an unsteered request may not share a step. ``padded`` is False when no try did (or the two row
-    counts round alike); ``alone`` is the prompt run by itself.
-    """
-    import asyncio
-
-    inner = model.model
-
-    def cpu(rows: dict) -> dict:
-        return {a: t.float().cpu() for a, t in rows.items()}
-
-    async def solo() -> dict:
-        return await inner.capture(tokens, points, steering_spec=steer)
-
-    async def shared() -> dict:
-        ours, _ = await asyncio.gather(
-            inner.capture(tokens, points, steering_spec=steer),
-            inner.capture(filler, filler_points, steering_spec=steer),
-        )
-        return ours
-
-    alone = cpu(model.runner.run(solo(), what="solo capture"))
-    rows = alone
-    for _ in range(tries):
-        rows = cpu(model.runner.run(shared(), what="padded capture"))
-        if any(not torch.equal(rows[a], alone[a]) for a in points if a.name == "resid_post"):
-            return rows, True, alone
-    warnings.warn(
-        f"the filler never shared the prompt's step in {tries} tries: comparing within the batch non-invariance",
-        stacklevel=2,
-    )
-    return rows, False, alone
 
 
 def test_the_expert_rebuild_closes_against_the_kernel_at_every_kind_of_visit(checkpoint, monkeypatch) -> None:  # noqa: ANN001
@@ -242,17 +190,15 @@ def test_vllm_static_reads_the_hooked_rows_visit_by_visit(checkpoint) -> None:  
     Static keeps vLLM's graphs on Inkling, so its prefill runs padded to a captured row count, and
     Inkling's prefill is not batch-invariant (vllm-project/vllm#75497): some GEMMs round differently
     with the row count. The hooked reference therefore runs the prompt with a second, filler prompt in
-    the same step, filling it to the same row count, as the vLLM maintainers did. Then:
+    the same step (:func:`harness.run_in_one_step`), filling it to the same row count, as the vLLM
+    maintainers did. Unpadded, ``resid_post`` differs by 3.5-10% at the last visit. Then:
 
-    - ``resid_post`` and every expert point (indices, act, gate, up) match the hooked engine on the
-      prompt, within the batch non-invariance: usually bit for bit, but whether the filler shares
-      the prompt's step is the scheduler's call, so a run can come out unpadded on one side and
-      round differently (3.5-8.5% on ``resid_post`` at the last visit, measured on the real
-      checkpoint). Routing must agree on nearly every token, and each read within 10%;
-    - a generation's ``resid_post`` and expert points match the hooked engine's on each decode step
-      (one row, which the size-1 graph replays unpadded).
+    - ``resid_post`` and every expert point (indices, act, gate, up) match the hooked engine bit for
+      bit on the prompt;
+    - a generation's ``resid_post`` and expert points match the hooked engine's, whose prompt is padded
+      the same way: the decode steps (one row, which the size-1 graph replays unpadded) read the KV
+      cache the prompt left.
     """
-
     from interp_engine import load_model
     from interp_engine.address import Address
     from interp_engine.sync import sync_model
@@ -272,9 +218,19 @@ def test_vllm_static_reads_the_hooked_rows_visit_by_visit(checkpoint) -> None:  
         return {a: t.float().cpu() for a, t in rows.items()}
 
     try:
-        prefill, padded, alone = _padded_reference(model, tokens, filler, points, resid[:1])
-        _, rows = model.capture_generation(tokens, points, max_tokens=4, temperature=0.0)
-        hooked = (prefill, cpu(rows))
+        model.capture(tokens, resid[:1])  # the engine starts on first use
+
+        async def padded() -> tuple[dict, dict]:
+            inner = model.model
+            ours, _ = await run_in_one_step(inner, inner.capture(tokens, points), inner.capture(filler, resid[:1]))
+            (_, rows), _ = await run_in_one_step(
+                inner,
+                inner.capture_generation(tokens, points, max_tokens=4, temperature=0.0),
+                inner.capture(filler, resid[:1]),
+            )
+            return cpu(ours), cpu(rows)
+
+        hooked = model.runner.run(padded(), what="padded capture")
     finally:
         _free(model)
 
@@ -301,40 +257,14 @@ def test_vllm_static_reads_the_hooked_rows_visit_by_visit(checkpoint) -> None:  
 
     for a in points:
         h, s = hooked[0][a], static[0][a].reshape(hooked[0][a].shape)
-        if padded:
-            assert torch.equal(h, s), f"{a} prefill: static differs from the padded hooked step"
-            continue
-        if torch.equal(h, s):
-            continue
-        if a.name == "expert_indices":
-            # The routed set per token: a near-tie between two experts may flip with the rounding.
-            same = (h.sort(-1).values == s.sort(-1).values).all(-1).float().mean().item()
-            assert same >= 0.9, f"{a} prefill: routing agrees on only {same:.0%} of tokens"
-            continue
-        rel = ((h - s).norm() / h.norm()).item()
-        assert rel < _loose(a), f"{a} prefill: static differs from the unpadded hooked step by {rel:.2e}"
-    # A generation's capture is one forward over the prompt and the generated tokens, which the hooked
-    # engine runs at its own row count and static at a captured one: the gap of the prompt run alone
-    # on the hooked engine against static's prefill, which this holds it to.
+        assert torch.equal(h, s), f"{a} prefill: static differs from the padded hooked step"
     for a in points:
         h, s = hooked[1][a], static[1][a].reshape(hooked[1][a].shape)
         if a.name == "expert_indices":
-            # Near-ties flip with the rounding more often over the longer generation forward: held to
-            # how well routing agrees on the prompt alone, less a margin.
-            same = (h.sort(-1).values == s.sort(-1).values).all(-1).float().mean().item()
-            ref = alone[a]
-            alike = (
-                (ref.sort(-1).values == static[0][a].reshape(ref.shape).sort(-1).values).all(-1).float().mean().item()
-            )
-            assert same >= alike - 0.2, (
-                f"{a} generation: routing agrees on only {same:.0%} of tokens, against {alike:.0%} on the prompt alone"
-            )
+            assert torch.equal(h, s), f"{a} decode: routing differs from the hooked engine"
             continue
         rel = ((h - s).norm() / h.norm()).item()
-        floor = ((alone[a] - static[0][a].reshape(alone[a].shape)).norm() / alone[a].norm()).item()
-        assert rel <= max(_loose(a), 1.5 * floor + 1e-2), (
-            f"{a} generation: static differs from hooked by {rel:.2e}, against {floor:.2e} on the prompt alone"
-        )
+        assert rel < 1e-2, f"{a} decode: static differs from hooked by {rel:.2e}"
     same_layer = [hooked[0][Address("resid_post", v)] for v in (6, 18)]
     assert not torch.allclose(*same_layer), "two passes of one physical layer read the same rows"
 
@@ -353,8 +283,6 @@ def test_vllm_static_steers_an_expert_neuron_as_the_hooked_engine_does(checkpoin
     - over four greedy decode steps, the steered generation matches the hooked one;
     - the steer moved something, and the filler did not move.
     """
-    import asyncio
-
     from interp_engine import load_model
     from interp_engine.address import Address
     from interp_engine.expert_neurons import capture_experts, expert_neuron_steering, expert_shape
@@ -374,19 +302,20 @@ def test_vllm_static_steers_an_expert_neuron_as_the_hooked_engine_does(checkpoin
         return {a: t.float().cpu() for a, t in rows.items()}
 
     def run_all(m) -> dict:  # noqa: ANN001
-        async def padded(steer) -> tuple[dict, dict]:  # noqa: ANN001
+        async def padded(steer) -> tuple:  # noqa: ANN001
             inner = m.model
-            ours, theirs = await asyncio.gather(
-                inner.capture(tokens, points, steering_spec=steer), inner.capture(filler, resid)
+            ours, theirs = await run_in_one_step(
+                inner, inner.capture(tokens, points, steering_spec=steer), inner.capture(filler, resid)
             )
-            return cpu(ours), cpu(theirs)
+            (ids, rows), _ = await run_in_one_step(
+                inner,
+                inner.capture_generation(tokens, resid, max_tokens=4, temperature=0.0, steering_spec=steer),
+                inner.capture(filler, resid),
+            )
+            return cpu(ours), cpu(theirs), cpu(rows), ids
 
-        out = {}
-        for name, steer in specs.items():
-            prompt, filler_rows = m.runner.run(padded(steer), what=f"padded capture ({name})")
-            ids, rows = m.capture_generation(tokens, resid, max_tokens=4, temperature=0.0, steering_spec=steer)
-            out[name] = (prompt, filler_rows, cpu(rows), ids)
-        return out
+        m.capture(tokens, resid)  # the engine starts on first use
+        return {name: m.runner.run(padded(steer), what=f"padded {name}") for name, steer in specs.items()}
 
     try:
         shape = expert_shape(model, visit)
@@ -400,11 +329,7 @@ def test_vllm_static_steers_an_expert_neuron_as_the_hooked_engine_does(checkpoin
             "ablate": expert_neuron_steering(visit, expert, unit, shape, scale=0.0),
             "add": expert_neuron_steering(visit, expert, unit, shape, add=4.0 * max(top, 1.0)),
         }
-        hooked = {}
-        for name, steer in specs.items():
-            prompt, padded, alone = _padded_reference(model, tokens, filler, points, resid, steer=steer)
-            ids, rows = model.capture_generation(tokens, resid, max_tokens=4, temperature=0.0, steering_spec=steer)
-            hooked[name] = (prompt, padded, alone, cpu(rows), ids)
+        hooked = run_all(model)
     finally:
         _free(model)
 
@@ -426,34 +351,21 @@ def test_vllm_static_steers_an_expert_neuron_as_the_hooked_engine_does(checkpoin
     finally:
         _free(model)
 
-    def rel(h, s) -> float:  # noqa: ANN001
-        return ((h - s).norm() / h.norm()).item()
-
     base_prompt = static["base"][0]
     for name in ("ablate", "add"):
-        h_prompt, padded, h_alone, h_gen, h_ids = hooked[name]
+        h_prompt, _, h_gen, h_ids = hooked[name]
         s_prompt, s_filler, s_gen, s_ids = static[name]
         moved = (s_prompt[resid[1]] - base_prompt[resid[1]]).norm() / base_prompt[resid[1]].norm()
         assert moved > 1e-4, f"{name}: the static steer did not move the coda ({moved:.2e})"
         for a in points:
-            s = s_prompt[a].reshape(h_prompt[a].shape)
-            if padded:
-                gap = rel(h_prompt[a], s)
-                assert gap < 1e-3, f"{name} {a} prefill: static differs from the padded hooked steer by {gap:.2e}"
-                continue
-            # Off the padded step, the steered gap is the unsteered one, measured the same way: the
-            # prompt alone on the hooked engine against static. A write on the wrong rows, visit or
-            # expert would add to it.
-            gap = rel(h_alone[a], s)
-            floor = rel(hooked["base"][2][a], static["base"][0][a].reshape(h_alone[a].shape))
-            assert gap <= 1.25 * floor + 1e-3, (
-                f"{name} {a} prefill: static differs from the unpadded hooked steer by {gap:.2e}, "
-                f"against {floor:.2e} with no steer"
-            )
+            h, s = h_prompt[a], s_prompt[a].reshape(h_prompt[a].shape)
+            rel = ((h - s).norm() / h.norm()).item()
+            assert rel < 1e-3, f"{name} {a} prefill: static differs from the hooked steer by {rel:.2e}"
         for a in resid:
             assert torch.equal(s_filler[a], static["base"][1][a]), f"{name}: the unsteered filler moved at {a}"
-            gap = rel(h_gen[a], s_gen[a].reshape(h_gen[a].shape))
-            assert gap < _loose(a), f"{name} {a} generation: static differs from the hooked steer by {gap:.2e}"
+            h, s = h_gen[a], s_gen[a].reshape(h_gen[a].shape)
+            rel = ((h - s).norm() / h.norm()).item()
+            assert rel < 1e-2, f"{name} {a} decode: static differs from the hooked steer by {rel:.2e}"
         assert list(h_ids.token_ids) == list(s_ids.token_ids), f"{name}: the steered greedy tokens differ"
 
 

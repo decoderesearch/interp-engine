@@ -32,6 +32,9 @@ pytestmark = [
 ]
 
 PROMPT = "The quick brown fox jumps over the lazy dog, and then the dog chases the fox around the yard."
+# Where FlashInfer can build its kernels, vLLM picks its fused MoE op for an unquantized model, and that
+# op has no float32 version: the engine core dies at startup. Triton runs float32.
+FP32_MOE = {"kernel_config": {"moe_backend": "triton"}}
 
 
 def _write_tiny(kind: str, path) -> None:  # noqa: ANN001
@@ -115,7 +118,14 @@ def test_vllm_expert_neurons_match_transformers(kind: str, tmp_path, monkeypatch
     monkeypatch.setenv("VLLM_TUNED_CONFIG_FOLDER", str(tiles))
 
     model = sync_model(
-        load_model(str(tmp_path), backend="vllm", dtype="float32", max_model_len=256, gpu_memory_utilization=0.25)
+        load_model(
+            str(tmp_path),
+            backend="vllm",
+            dtype="float32",
+            max_model_len=256,
+            gpu_memory_utilization=0.25,
+            extra_vllm_kwargs=FP32_MOE,
+        )
     )
     try:
         got = capture_experts(model, tokens, layers)
@@ -325,7 +335,14 @@ def test_steering_an_expert_neuron_equals_editing_its_down_column(kind: str, tmp
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")  # the weight edit is a function shipped to the worker
 
     model = sync_model(
-        load_model(str(tmp_path), backend="vllm", dtype="float32", max_model_len=256, gpu_memory_utilization=0.25)
+        load_model(
+            str(tmp_path),
+            backend="vllm",
+            dtype="float32",
+            max_model_len=256,
+            gpu_memory_utilization=0.25,
+            extra_vllm_kwargs=FP32_MOE,
+        )
     )
     layer, out = 1, Address("resid_post", 2)
 
@@ -392,7 +409,14 @@ def test_a_global_expert_steer_is_the_per_request_one_on_every_request(kind: str
     monkeypatch.setenv("VLLM_TUNED_CONFIG_FOLDER", str(tiles))
 
     model = sync_model(
-        load_model(str(tmp_path), backend="vllm", dtype="float32", max_model_len=256, gpu_memory_utilization=0.25)
+        load_model(
+            str(tmp_path),
+            backend="vllm",
+            dtype="float32",
+            max_model_len=256,
+            gpu_memory_utilization=0.25,
+            extra_vllm_kwargs=FP32_MOE,
+        )
     )
     layer, out, act = 1, Address("resid_post", 2), Address("expert_act", 1)
     points = [out, act]
@@ -593,7 +617,13 @@ def test_the_expert_points_on_every_serving_path(tmp_path, monkeypatch) -> None:
     tiles = tmp_path / "moe_tiles"
     _small_moe_tiles(tiles, n_experts=8, d_expert=64)
     monkeypatch.setenv("VLLM_TUNED_CONFIG_FOLDER", str(tiles))
-    kw = {"backend": "vllm", "dtype": "float32", "max_model_len": 256, "gpu_memory_utilization": 0.25}
+    kw = {
+        "backend": "vllm",
+        "dtype": "float32",
+        "max_model_len": 256,
+        "gpu_memory_utilization": 0.25,
+        "extra_vllm_kwargs": FP32_MOE,
+    }
     layer = 1
     points = [f"expert_act.{layer}", f"expert_indices.{layer}", f"expert_weights.{layer}"]
 
