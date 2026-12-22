@@ -506,6 +506,11 @@ def _capture_eager(
         # A message gate runs only on the passes after the first, so its first call is pass 1's.
         return slot.occurrence - 1 if address.name in LOOP_MESSAGE_POINTS else slot.occurrence
 
+    def stop_once_read() -> None:
+        """End the forward if every point is in: the hooked ones and the rebuilt expert ones."""
+        if all(a in cache.tensors for a in hookable) and all(a in expert_tensors for a in expert_points):
+            raise _StopForward
+
     def make_reader(keys: list[Address], occurrence: int | None = None):
         # Every key in one group shares a target *and* its coordinates (see `targets` below), so the
         # stream is a property of the reader rather than of the individual key.
@@ -538,15 +543,17 @@ def _capture_eager(
             for key in keys:
                 scale = scales.get(key)
                 cache.tensors[key] = stored if scale is None else stored * scale
-            if stop_early and all(key in cache.tensors for key in hookable):
-                raise _StopForward
+            if stop_early:
+                stop_once_read()
 
         return _reader
 
     with (
         HookManager() as hm,
         capture_attn_scores(model, score_layers, detach=detach) as scores,
-        eager_expert_points(model, expert_points, detach=detach) as expert_tensors,
+        eager_expert_points(
+            model, expert_points, detach=detach, on_read=stop_once_read if stop_early else None
+        ) as expert_tensors,
     ):
         # Distinct point names can resolve to the same ``(module, input/output)`` target:
         # ``mlp_out_post`` aliases ``mlp_out`` on every architecture without post-sublayer norms.
@@ -584,7 +591,7 @@ def _capture_eager(
                     **({"past_key_values": past_key_values} if use_cache else {}),
                 )
         except _StopForward:
-            # Raised by the reader of the last requested point (see `make_reader`): everything asked
+            # Raised by the reader of the last requested point (see `stop_once_read`): everything asked
             # for is in `cache.tensors`, and nothing after it could change those values.
             pass
         cache.output = output
@@ -593,7 +600,7 @@ def _capture_eager(
         for address, tensor in expert_tensors.items():
             cache.tensors[address] = tensor.reshape(*input_ids.shape, *tensor.shape[1:])
 
-    missing = [str(key) for key in hookable if key not in cache.tensors]
+    missing = [str(key) for key in [*hookable, *expert_points] if key not in cache.tensors]
     if missing:
         # A registered hook that never fired means the module was not called: a block whose forward
         # was replaced by a fused kernel (transformers' MXFP4 gpt-oss routes inline, leaving the

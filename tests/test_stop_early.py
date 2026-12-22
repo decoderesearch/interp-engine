@@ -83,3 +83,59 @@ def test_stop_early_on_a_looped_trunk_stops_after_the_last_visit() -> None:
         assert torch.equal(full.tensors[key], early.tensors[key]), key
     # Prelude once, core layers through visit 5 (layer 2 twice, layer 3 twice), nothing after.
     assert counts == [1, 1, 2, 2, 0, 0, 0], counts
+
+
+@pytest.mark.parametrize(
+    ("points", "ran"),
+    [
+        (["resid_post.0", "expert_act.2"], [1, 1, 1, 0]),  # the expert point is the deepest
+        (["expert_act.0", "resid_post.1"], [1, 1, 0, 0]),  # a hooked point is
+        (["expert_act.1"], [1, 1, 0, 0]),  # nothing is hooked at all
+        (["expert_gate.0", "expert_up.1", "expert_act.1"], [1, 1, 0, 0]),
+    ],
+)
+def test_stop_early_waits_for_the_expert_points(points, ran) -> None:  # noqa: ANN001
+    from tests.test_eager_expert_neurons import TOKENS, _olmoe
+
+    hf, model = _olmoe()
+    full = capture(model, TOKENS, points)
+    # Counted on the way in: a pass that stops inside a block never leaves it.
+    entered = [0] * 4
+    handles = [
+        m.register_forward_pre_hook(lambda *_a, i=i: entered.__setitem__(i, entered[i] + 1))
+        for i, m in enumerate([*hf.model.layers, hf.lm_head])
+    ]
+    try:
+        early = capture(model, TOKENS, points, stop_early=True)
+    finally:
+        for h in handles:
+            h.remove()
+    assert set(map(str, early.tensors)) == set(points) == set(map(str, full.tensors))
+    for key in full.tensors:
+        assert torch.equal(full.tensors[key], early.tensors[key]), key
+    assert entered == ran
+    assert early.output is None
+
+
+@pytest.mark.parametrize("stop_early", [False, True])
+def test_an_expert_point_whose_experts_never_ran_is_refused(stop_early, monkeypatch) -> None:  # noqa: ANN001
+    from tests.test_eager_expert_neurons import TOKENS, _olmoe
+
+    hf, model = _olmoe()
+    monkeypatch.setattr(hf.model.layers[1], "forward", lambda x, *_a, **_k: x)  # a layer the forward skips
+    with pytest.raises(ValueError, match=r"Captured nothing at \['expert_act.1'\]"):
+        capture(model, TOKENS, ["resid_post.0", "expert_act.1"], stop_early=stop_early)
+
+
+def test_stop_early_waits_for_the_named_visit_of_a_looped_layers_experts() -> None:
+    from tests.test_eager_expert_neurons import TOKENS, _inkling
+
+    _hf, model = _inkling()
+    # Visits 3 and 5 are one physical layer on the core's first and second pass.
+    points = ["resid_post.3", "expert_act.5"]
+    full = capture(model, TOKENS, points)
+    early = capture(model, TOKENS, points, stop_early=True)
+    assert set(map(str, early.tensors)) == set(points)
+    for key in full.tensors:
+        assert torch.equal(full.tensors[key], early.tensors[key]), key
+    assert early.output is None
