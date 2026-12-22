@@ -96,7 +96,7 @@ model = load_model("openai/gpt-oss-20b", backend="vllm", dtype="auto", max_model
 ```
 
 `dtype="auto"` is load-bearing. Served natively this checkpoint is 12.8 GiB; ask for `bfloat16` and
-transformers expands it to ~41 GiB. Install `pip install 'interp-engine[quant]'` or transformers will
+transformers expands it to ~39 GiB. Install `pip install 'interp-engine[quant]'` or transformers will
 do the same expansion on its own, by warning.
 
 ### Gradients through the forward (fitted; the no-gradient version was measured)

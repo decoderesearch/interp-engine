@@ -509,9 +509,11 @@ export function withDefaults(
   return {
     ...spec,
     maxModelLen: maxLen,
-    maxNumBatchedTokens:
+    maxNumBatchedTokens: Math.max(
       spec.maxNumBatchedTokens ||
-      (spec.backend === "vllm-static" ? 8192 : 2048),
+        (spec.backend === "vllm-static" ? 8192 : 2048),
+      facts.minBatchedTokens,
+    ),
     maxNumSeqs: spec.maxNumSeqs || 256,
     gpuMemoryUtilization: spec.gpuMemoryUtilization || 0.9,
     dtype: spec.dtype || "auto",
@@ -1283,17 +1285,26 @@ export function estimate(
     });
   }
 
-  const graphs = graphsOn(spec)
-    ? Math.trunc(CALIBRATION.graph_pool_gib * GIB)
-    : 0;
-  if (graphs) {
-    terms.push({
-      name: "graph_pool",
-      bytes: graphs,
-      side: "pool",
-      note: "CUDA graph capture pool",
-    });
-  }
+  const graphs = Math.trunc(
+    (graphsOn(spec)
+      ? CALIBRATION.graph_pool_gib
+      : CALIBRATION.eager_profile_peak_gib) * GIB,
+  );
+  terms.push(
+    graphsOn(spec)
+      ? {
+          name: "graph_pool",
+          bytes: graphs,
+          side: "pool",
+          note: "CUDA graph capture pool",
+        }
+      : {
+          name: "profile_peak",
+          bytes: graphs,
+          side: "pool",
+          note: "the profiling run's activation peak, charged against vLLM's budget",
+        },
+  );
 
   const shards = kvShards(facts, tp);
   const kvFloor = Math.trunc(
@@ -1664,9 +1675,17 @@ export function fit(
     ? [maxModelLen]
     : [advertised, ...CONTEXT_LADDER.filter((size) => size < advertised)];
 
-  const asked =
-    maxNumBatchedTokens || (backend === "vllm-static" ? 8192 : 2048);
-  const batchWidths = [asked, ...CAPTURE_SIZES.filter((size) => size < asked)];
+  const asked = Math.max(
+    maxNumBatchedTokens || (backend === "vllm-static" ? 8192 : 2048),
+    facts.minBatchedTokens,
+  );
+  // Below the checkpoint's floor vLLM raises the width back, so a narrower rung is not a real option.
+  const batchWidths = [
+    asked,
+    ...CAPTURE_SIZES.filter(
+      (size) => size >= facts.minBatchedTokens && size < asked,
+    ),
+  ];
 
   // Context-major: the largest context that fits is worth more than the widest prefill batch,
   // because too small a context refuses requests outright while a narrow batch only slows prefill.

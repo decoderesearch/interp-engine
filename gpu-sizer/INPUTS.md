@@ -82,7 +82,7 @@ that reports on-disk bytes will tell you a 12B model fits a 24 GiB card, and it 
 
 ```python
 load_model("openai/gpt-oss-20b")                                    # 12.8 GiB, MXFP4 served natively
-load_model("openai/gpt-oss-20b", backend="eager", dtype="bfloat16") # 41.2 GiB, expanded
+load_model("openai/gpt-oss-20b", backend="eager", dtype="bfloat16") # 39.0 GiB, expanded
 load_model("openai/gpt-oss-20b", backend="vllm",  dtype="bfloat16") # 12.8 GiB, still packed
 ```
 

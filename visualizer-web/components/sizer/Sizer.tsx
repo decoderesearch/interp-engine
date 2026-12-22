@@ -129,7 +129,7 @@ const BACKEND_BARS: Record<
     risk: {
       height: "h-7",
       title: "A quantized checkpoint expands on load",
-      body: "transformers reads dtype as the width to materialize the weights in, rather than as an activation dtype, so a packed checkpoint is unpacked on the way in: DeepSeek-V4's fp8 goes 155 → 567 GiB, and gpt-oss-20b's MXFP4 12.8 → 41.2. It also happens silently whenever the fp8 or MXFP4 kernels are missing, whatever dtype was asked for. An unquantized checkpoint, or a quantized one at dtype=auto with its kernels installed, stays at the bottom of the bar.",
+      body: "transformers reads dtype as the width to materialize the weights in, rather than as an activation dtype, so a packed checkpoint is unpacked on the way in: DeepSeek-V4's fp8 goes 155 → 567 GiB, and gpt-oss-20b's MXFP4 12.8 → 39.0. It also happens silently whenever the fp8 or MXFP4 kernels are missing, whatever dtype was asked for. An unquantized checkpoint, or a quantized one at dtype=auto with its kernels installed, stays at the bottom of the bar.",
     },
   },
 };

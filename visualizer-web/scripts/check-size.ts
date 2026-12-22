@@ -151,13 +151,11 @@ function check(label: string, got: unknown, want: unknown): void {
  *
  * The **logical** parameter count is the only quantity the two sides reach by genuinely different
  * routes: Python reads the shards' own headers through `huggingface_hub`, while the browser reads
- * the Hub's aggregated `safetensors.parameters` and only falls back to headers on a repo with
- * variant shards. The two disagree in kind as well as in detail — the aggregate is already unpacked
- * where the headers are not — so agreement here is corroboration rather than a tautology, and a
- * repo can hold a few small tensors one counts and the other does not. On
- * `nvidia/Llama-3.3-70B-Instruct-FP4` that is 160 BF16 elements plus 960 F32 out of 74.8 billion --
- * 1.5e-8 relative, and 2,240 bytes on the "if this dequantized" figure, which is the only number it
- * feeds.
+ * the Hub's aggregated `safetensors.parameters` and only falls back to headers where the aggregate
+ * is ambiguous (variant shards, or a 4-bit scheme packed in bytes). The two disagree in kind as well
+ * as in detail — the aggregate is already unpacked where the headers are not — so agreement here is
+ * corroboration rather than a tautology, and a repo can hold a few small tensors one counts and the
+ * other does not. It feeds one number, the "if this dequantized" figure.
  *
  * A tolerance is honest here and would not be anywhere else: every *memory* term is compared to the
  * byte, and this is a count neither side uses to size anything. The bound is four orders of magnitude

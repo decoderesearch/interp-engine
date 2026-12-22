@@ -7,7 +7,7 @@
  *
  * - a plain bf16 repo, where the index and the file sizes must agree
  * - `openai/gpt-oss-20b`, the variant-shard and silent-dequantization case, whose dequantized size
- *   must come out at the documented 41.18 GiB rather than the 12.82 GiB it occupies packed
+ *   must come out at 38.96 GiB rather than the 12.82 GiB it occupies packed
  * - a gated repo with no token, which must still size exactly while reporting no trunk dims
  *
  * The expected numbers are `interp_engine.memory`'s, so a divergence between the two
@@ -69,9 +69,9 @@ const CASES: Expectation[] = [
     id: "openai/gpt-oss-20b",
     source: "safetensors-index",
     onDiskGib: 12.8162,
-    paramCount: 22_109_150_784,
+    paramCount: 20_914_757_184,
     quantMethod: "mxfp4",
-    dequantizedGib: 41.1815,
+    dequantizedGib: 38.9568,
     vllmGib: 12.8162,
     dims: { nLayers: 24, dModel: 2880, nKvHeads: 8, headDim: 64 },
     why: "variant shards under original/, and the silent-dequantization trap this module exists for",
@@ -80,15 +80,15 @@ const CASES: Expectation[] = [
     id: "RedHatAI/Qwen3-32B-quantized.w4a16",
     source: "safetensors-index",
     onDiskGib: 17.8846,
-    paramCount: 33_005_918_080,
+    paramCount: 32_762_123_264,
     quantMethod: "compressed-tensors int4",
-    dequantizedGib: 61.4783,
+    dequantizedGib: 61.0242,
     vllmGib: 17.8846,
     dims: { nLayers: 64, dModel: 5120, nKvHeads: 8, headDim: 128 },
     why:
       "W4A16 in a compressed-tensors container: the width comes from config_groups, and the Hub's " +
-      "I32 aggregate arrives already unpacked (31.2e9 for 3.9e9 stored words), so it must not be " +
-      "unpacked again",
+      "I32 aggregate arrives already unpacked (31.2e9 for 3.9e9 stored words) and without the " +
+      "scales, so it must not be unpacked again",
   },
   {
     id: "google/gemma-3-12b-pt",

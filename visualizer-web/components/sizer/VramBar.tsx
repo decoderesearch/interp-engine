@@ -36,6 +36,7 @@ const COLOR: Record<string, string> = {
   fragmentation: "bg-slate-200",
   static_buffers: "bg-violet-500",
   graph_pool: "bg-fuchsia-500",
+  profile_peak: "bg-fuchsia-300",
   reserved: "bg-amber-500",
   // Eager's prompt-driven terms, which are the ones that OOM it.
   logits: "bg-amber-500",

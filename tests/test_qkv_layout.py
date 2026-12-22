@@ -167,9 +167,15 @@ def test_pythia_can_capture_value_at_all():
 def test_splitting_is_refused_when_there_is_nothing_fused():
     """Llama-shaped models have standalone q/k/v; asking to split says so rather than guessing."""
     model = load_model(GPT2, device="cpu", attn_implementation="eager", required=parity_required())
-    object.__setattr__(model.arch.quirks, "qkv_layout", QKVLayout.SEPARATE)
-    with pytest.raises(ValueError, match="standalone q/k/v"):
-        split_fused_qkv(model, torch.zeros(1, 3, 2304))
+    quirks = model.arch.quirks
+    recorded = quirks.qkv_layout
+    # `load_model` hands every test the same cached model, so the layout has to go back.
+    object.__setattr__(quirks, "qkv_layout", QKVLayout.SEPARATE)
+    try:
+        with pytest.raises(ValueError, match="standalone q/k/v"):
+            split_fused_qkv(model, torch.zeros(1, 3, 2304))
+    finally:
+        object.__setattr__(quirks, "qkv_layout", recorded)
 
 
 def test_the_two_backends_disagree_about_gpt_neox_on_purpose():

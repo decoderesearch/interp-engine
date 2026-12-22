@@ -82,7 +82,19 @@ export interface WeightBytes {
 export interface ModelMemoryFacts {
   modelId: string;
   weights: WeightBytes;
+  /**
+   * Decoder layers, or on a looped trunk (Inkling 2) its *visits*: each loop pass keeps its own KV
+   * cache for the core layers, and static taps, the lens and the activations are all per visit.
+   */
   nLayers: number;
+  /** On a looped trunk, the decoder layers in the checkpoint; 0 everywhere else. */
+  physicalLayers: number;
+  /**
+   * The `max_num_batched_tokens` vLLM will not boot this checkpoint below (8192 on a multimodal
+   * wrapper, `interp_engine.facts.min_batched_tokens`); 0 when unconstrained. The engine raises a
+   * smaller ask to it, so sizing at the smaller value prices buffers that are never that small.
+   */
+  minBatchedTokens: number;
   dModel: number;
   nHeads: number;
   nKvHeads: number;
@@ -259,6 +271,40 @@ const SCHEME_WIDTH: readonly (readonly [readonly string[], number])[] = [
   ],
 ];
 
+/**
+ * Names of the tensors a quantized checkpoint keeps *beside* its weights: scales, zero points, packed
+ * shapes, calibration ranges. Exact endings only, because models have real parameters with "scale" in
+ * their names. Mirrors `interp_engine.memory._QUANT_METADATA`.
+ */
+const QUANT_METADATA = new RegExp(
+  [
+    "(?:^|[._])weight_(?:scale(?:_2|_inv)?|global_scale|zero_point|shape|g_idx|amax|outer_scale_denominator)$",
+    "(?:^|\\.)(?:(?:input|output)_(?:scale|global_scale|zero_point)|[qkv]_(?:scale|zero_point))$",
+    "(?:^|\\.)weight\\.(?:absmax|quant_map|nested_absmax|nested_quant_map|quant_state\\..+)$",
+    "(?:^|\\.)(?:SCB|weight_format)$",
+  ].join("|"),
+);
+
+/** Endings too plain to trust alone, and the packed payload that has to sit beside them. */
+const QUANT_METADATA_BESIDE: [string, string][] = [
+  [".scales", ".qweight"],
+  [".qzeros", ".qweight"],
+  [".g_idx", ".qweight"],
+  ["_scales", "_blocks"],
+];
+
+/** Whether a tensor is quantization metadata; mirrors `interp_engine.memory.quant_metadata_by_dtype`. */
+function isQuantMetadata(name: string, names: { has(n: string): boolean }) {
+  return (
+    QUANT_METADATA.test(name) ||
+    QUANT_METADATA_BESIDE.some(
+      ([ending, payload]) =>
+        name.endsWith(ending) &&
+        names.has(name.slice(0, -ending.length) + payload),
+    )
+  );
+}
+
 /** Bytes per logical parameter for a scheme, or null when it is not recognized. */
 export function schemeWidth(quantMethod: string): number | null {
   const text = (quantMethod || "").toLowerCase();
@@ -285,6 +331,9 @@ export function schemeWidth(quantMethod: string): number | null {
  * `hubAggregate` says the counts are the Hub's rather than the headers'. The Hub reports a
  * pack-quantized `I32` bucket as parameters, not words — Kimi-K2.6's 127e9 int32 words arrive as
  * 1015e9 — while it leaves `U8` as stored bytes, so only that one tag is taken as already unpacked.
+ *
+ * Header counts should leave out the scheme's own scales and zero points, which are not parameters
+ * either; {@link readShardHeaders} counts those apart.
  *
  * An unquantized checkpoint is unaffected: its buckets are all float, so containers and parameters
  * are the same thing.
@@ -543,12 +592,11 @@ function hasVariantShards(info: RepoInfo): boolean {
 /**
  * Stored elements per dtype, read from the shards' own safetensors headers.
  *
- * Only needed when the repo ships variant shards and the Hub's aggregate therefore describes more
- * than the checkpoint. On `openai/gpt-oss-20b` the aggregate says `{BF16: 1.80e9, U8: 19.11e9}`
- * while the served checkpoint holds `{BF16: 1.80e9, U8: 10.15e9}` — the `BF16` bucket is identical
- * and only `U8` inflates, so no scaling of the aggregate can recover it and the headers are the
- * only honest source. Reading them turns the dequantized figure from a guess into 41.18 GiB, which
- * is what the checkpoint actually expands to.
+ * Needed where the Hub's aggregate cannot be trusted to be this checkpoint's parameter count: when
+ * the repo ships variant shards, and when a 4-bit scheme packs its weights in bytes. For the second,
+ * the aggregate holds unpacked parameters where the Hub recognized the scheme (`openai/gpt-oss-20b`)
+ * and raw stored bytes with the scales included where it did not
+ * (`nvidia/Llama-3.3-70B-Instruct-FP4`), and nothing in the aggregate says which.
  *
  * Two range requests per shard, a few KB each: eight bytes for the header length, then the header.
  * The Hub redirects these to its CDN, which answers `access-control-allow-origin: *` on the 206, so
@@ -564,7 +612,9 @@ async function readShardHeaders(
   options: FetchOptions,
 ): Promise<ShardHeaders> {
   const totals: Record<string, number> = {};
+  const metadata: Record<string, number> = {};
   const shapes: Record<string, number[]> = {};
+  const tensors = new Map<string, { dtype: string; count: number }>();
   const perShard = await Promise.all(
     shards.map(async (shard) => {
       const url = `${HUB}/${modelId}/resolve/main/${shard}`;
@@ -604,10 +654,21 @@ async function readShardHeaders(
         1,
       );
       totals[dtype] = (totals[dtype] ?? 0) + count;
+      tensors.set(name, { dtype, count });
       if (DIM_BEARING.test(name)) shapes[name] = shape.map(Number);
     }
   }
-  return { elements: totals, shapes };
+  // After every shard is in, because a scale and its payload can sit in different ones.
+  for (const [name, { dtype, count }] of tensors) {
+    if (isQuantMetadata(name, tensors))
+      metadata[dtype] = (metadata[dtype] ?? 0) + count;
+  }
+  return {
+    elements: totals,
+    metadata,
+    shapes,
+    complete: perShard.length > 0 && perShard.every((header) => header !== null),
+  };
 }
 
 /**
@@ -623,8 +684,12 @@ const DIM_BEARING =
 interface ShardHeaders {
   /** Stored elements per safetensors dtype tag. */
   elements: Record<string, number>;
+  /** The part of `elements` that is quantization metadata rather than parameters. */
+  metadata: Record<string, number>;
   /** Shapes of the {@link DIM_BEARING} tensors, by tensor name. */
   shapes: Record<string, number[]>;
+  /** Whether every shard asked for was read. */
+  complete: boolean;
 }
 
 /**
@@ -906,6 +971,8 @@ function configParamCount(config: Json, facts: TrunkDims): number {
 
 interface TrunkDims {
   nLayers: number;
+  physicalLayers: number;
+  minBatchedTokens: number;
   dModel: number;
   nHeads: number;
   nKvHeads: number;
@@ -926,6 +993,8 @@ interface TrunkDims {
 
 const NO_DIMS: TrunkDims = {
   nLayers: 0,
+  physicalLayers: 0,
+  minBatchedTokens: 0,
   dModel: 0,
   nHeads: 0,
   nKvHeads: 0,
@@ -958,6 +1027,61 @@ function kvLatentWidth(cfg: Json): number {
   return rank + firstInt(cfg, ["qk_rope_head_dim"]);
 }
 
+/** vLLM's floor on `max_num_batched_tokens` for a multimodal wrapper; mirrors `facts.MM_MIN_BATCHED_TOKENS`. */
+const MM_MIN_BATCHED_TOKENS = 8192;
+
+/** The loop of a looped trunk: layers `start`..`end - 1` run `passes` times. */
+interface LoopPlan {
+  start: number;
+  end: number;
+  passes: number;
+}
+
+/**
+ * The loop a config describes, or null on an ordinary trunk. Mirrors `interp_engine.loop.loop_plan`:
+ * `loop_config` as the checkpoint states it, or transformers' flattened fields, on either level.
+ */
+function loopPlan(config: Json, nBlocks: number): LoopPlan | null {
+  const int = (value: unknown) =>
+    typeof value === "number" && Number.isInteger(value) ? value : null;
+  for (const holder of [config, asRecord(config.text_config)]) {
+    if (!holder) continue;
+    const loop = asRecord(holder.loop_config);
+    const start = int(loop ? loop.core_start : holder.loop_layer_index_start);
+    const end = int(loop ? loop.core_end : holder.loop_layer_index_end);
+    const passes = int(loop ? loop.num_passes : holder.loop_num_passes);
+    if (start === null || end === null || passes === null || passes < 2)
+      continue;
+    return start >= 0 && start < end && end <= nBlocks
+      ? { start, end, passes }
+      : null;
+  }
+  return null;
+}
+
+/**
+ * `[visits, kinds per visit]` on a looped trunk, else the layers unchanged. For memory a visit is a
+ * layer: vLLM and transformers both give every pass its own copy of the core layers' KV cache.
+ * Mirrors `interp_engine.memory.looped_layers`.
+ */
+function loopedLayers(
+  config: Json,
+  nLayers: number,
+  kinds: string[] | null,
+): [number, string[] | null] {
+  const plan = loopPlan(config, nLayers);
+  if (!plan) return [nLayers, kinds];
+  const visits: number[] = [];
+  for (let i = 0; i < plan.start; i += 1) visits.push(i);
+  for (let pass = 0; pass < plan.passes; pass += 1)
+    for (let i = plan.start; i < plan.end; i += 1) visits.push(i);
+  for (let i = plan.end; i < nLayers; i += 1) visits.push(i);
+  return [
+    visits.length,
+    kinds && kinds.length >= nLayers ? visits.map((i) => kinds[i]) : null,
+  ];
+}
+
 /** Mirrors the memory-relevant half of `interp_engine.facts.resolve_facts`. */
 function trunkDims(config: Json): TrunkDims {
   const cfg = textConfig(config);
@@ -972,6 +1096,8 @@ function trunkDims(config: Json): TrunkDims {
   const headDim = statedHeadDim || (nHeads ? Math.trunc(dModel / nHeads) : 0);
   const slidingWindow = firstInt(cfg, ["sliding_window"]);
   const kinds = layerTypes(cfg);
+  const blocks = firstInt(cfg, ["num_hidden_layers", "n_layer"]);
+  const [nLayers, visitKinds] = loopedLayers(config, blocks, kinds);
   // `n_positions` is the GPT-2 family's spelling, and transformers exposes it *as*
   // `max_position_embeddings` through `GPT2Config.attribute_map` -- so reading only the modern name
   // leaves gpt2 with no advertised context at all, and the sizer then recommends a 4096 default for
@@ -988,7 +1114,9 @@ function trunkDims(config: Json): TrunkDims {
   // per-layer table and loses nothing by having none.
   if (!kinds && slidingWindow) derivedDims.push("layer_types");
   return {
-    nLayers: firstInt(cfg, ["num_hidden_layers", "n_layer"]),
+    nLayers,
+    physicalLayers: nLayers === blocks ? 0 : blocks,
+    minBatchedTokens: cfg === config ? 0 : MM_MIN_BATCHED_TOKENS,
     dModel,
     nHeads,
     nKvHeads: effectiveKvHeads(cfg, nHeads),
@@ -1005,7 +1133,7 @@ function trunkDims(config: Json): TrunkDims {
       firstInt(cfg, ["intermediate_size", "moe_intermediate_size"]) ||
       4 * dModel,
     nExperts: firstInt(cfg, EXPERT_COUNT_FIELDS),
-    layerTypes: kinds,
+    layerTypes: visitKinds,
     slidingWindow: slidingWindow || null,
     nResidualStreams: residualStreams(cfg),
     maxPositionEmbeddings: context,
@@ -1169,6 +1297,7 @@ export async function resolveModel(
   // bytes on disk, and drops the ue8m0 scales. Unpacking that a second time would double a 291B
   // model, so `expert_dtype` is only handed to `logicalParamCount` on the header path.
   let fromHeaders = false;
+  let quantMetadata: Record<string, number> = {};
   if (hasVariantShards(info)) {
     const fromIndex = [
       ...new Set(Object.values(indexResult.data?.weight_map ?? {})),
@@ -1179,6 +1308,7 @@ export async function resolveModel(
     const measured = await readShardHeaders(id, shards, options);
     if (Object.keys(measured.elements).length) {
       elementsByDtype = measured.elements;
+      quantMetadata = measured.metadata;
       fromHeaders = true;
       recoverDims(measured.shapes);
     } else {
@@ -1218,6 +1348,27 @@ export async function resolveModel(
       quantMethod = method.toLowerCase();
   }
   if (!quantMethod) quantMethod = schemeFromHeaders(elementsByDtype);
+
+  // A 4-bit scheme packed in bytes is the case the aggregate is ambiguous on -- see
+  // `readShardHeaders`. If the headers cannot be read, the aggregate stands.
+  if (
+    !fromHeaders &&
+    schemeWidth(quantMethod) === 0.5 &&
+    Object.keys(elementsByDtype).some((tag) =>
+      ["U8", "I8"].includes(tag.toUpperCase()),
+    )
+  ) {
+    const indexed = Object.values(indexResult.data?.weight_map ?? {});
+    const shards = indexed.length
+      ? [...new Set(indexed)]
+      : rootShards(info).map((s) => s.rfilename);
+    const measured = await readShardHeaders(id, shards, options);
+    if (measured.complete) {
+      elementsByDtype = measured.elements;
+      quantMetadata = measured.metadata;
+      fromHeaders = true;
+    }
+  }
 
   // NVIDIA's ModelOpt exports declare both schemes in a sidecar and leave `config.json` with no
   // `quantization_config` at all, so this is the only place the KV width is stated. One small JSON,
@@ -1273,7 +1424,14 @@ export async function resolveModel(
 
   let paramCount = Object.keys(elementsByDtype).length
     ? logicalParamCount(
-        elementsByDtype,
+        quantMethod
+          ? Object.fromEntries(
+              Object.entries(elementsByDtype).map(([tag, count]) => [
+                tag,
+                count - (quantMetadata[tag] ?? 0),
+              ]),
+            )
+          : elementsByDtype,
         quantMethod,
         fromHeaders ? expertDtype : "",
         !fromHeaders,

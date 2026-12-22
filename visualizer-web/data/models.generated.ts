@@ -16,7 +16,7 @@ export interface CachedModel {
   sha: string;
 }
 
-export const GENERATED_AT = "2026-09-16T03:05:16.618Z";
+export const GENERATED_AT = "2026-12-22T06:13:29.797Z";
 
 /** Keyed by lowercased model id; `facts.modelId` keeps the canonical spelling. */
 export const MODEL_CACHE: Record<string, CachedModel> = {
@@ -35,6 +35,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "source": "safetensors-index"
       },
       "nLayers": 16,
+      "physicalLayers": 0,
+      "minBatchedTokens": 0,
       "dModel": 2048,
       "nHeads": 16,
       "nKvHeads": 16,
@@ -75,6 +77,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "source": "safetensors-index"
       },
       "nLayers": 64,
+      "physicalLayers": 0,
+      "minBatchedTokens": 0,
       "dModel": 5120,
       "nHeads": 40,
       "nKvHeads": 8,
@@ -180,6 +184,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "source": "file-sizes"
       },
       "nLayers": 24,
+      "physicalLayers": 0,
+      "minBatchedTokens": 0,
       "dModel": 2048,
       "nHeads": 16,
       "nKvHeads": 1,
@@ -222,6 +228,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "source": "file-sizes"
       },
       "nLayers": 30,
+      "physicalLayers": 0,
+      "minBatchedTokens": 0,
       "dModel": 3072,
       "nHeads": 24,
       "nKvHeads": 2,
@@ -265,6 +273,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "source": "file-sizes"
       },
       "nLayers": 24,
+      "physicalLayers": 0,
+      "minBatchedTokens": 0,
       "dModel": 1024,
       "nHeads": 16,
       "nKvHeads": 16,
@@ -309,6 +319,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "source": "safetensors-index"
       },
       "nLayers": 27,
+      "physicalLayers": 0,
+      "minBatchedTokens": 0,
       "dModel": 2048,
       "nHeads": 16,
       "nKvHeads": 16,
@@ -355,6 +367,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "source": "safetensors-index"
       },
       "nLayers": 43,
+      "physicalLayers": 0,
+      "minBatchedTokens": 0,
       "dModel": 4096,
       "nHeads": 64,
       "nKvHeads": 1,
@@ -401,6 +415,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "source": "safetensors-index"
       },
       "nLayers": 43,
+      "physicalLayers": 0,
+      "minBatchedTokens": 0,
       "dModel": 4096,
       "nHeads": 64,
       "nKvHeads": 1,
@@ -444,6 +460,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "source": "file-sizes"
       },
       "nLayers": 6,
+      "physicalLayers": 0,
+      "minBatchedTokens": 0,
       "dModel": 512,
       "nHeads": 8,
       "nKvHeads": 8,
@@ -484,6 +502,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "source": "config-count"
       },
       "nLayers": 12,
+      "physicalLayers": 0,
+      "minBatchedTokens": 0,
       "dModel": 768,
       "nHeads": 12,
       "nKvHeads": 12,
@@ -527,6 +547,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "source": "safetensors-index"
       },
       "nLayers": 46,
+      "physicalLayers": 0,
+      "minBatchedTokens": 0,
       "dModel": 4608,
       "nHeads": 32,
       "nKvHeads": 16,
@@ -569,6 +591,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "source": "safetensors-index"
       },
       "nLayers": 42,
+      "physicalLayers": 0,
+      "minBatchedTokens": 0,
       "dModel": 3584,
       "nHeads": 16,
       "nKvHeads": 8,
@@ -611,6 +635,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "source": "safetensors-index"
       },
       "nLayers": 48,
+      "physicalLayers": 0,
+      "minBatchedTokens": 8192,
       "dModel": 3840,
       "nHeads": 16,
       "nKvHeads": 8,
@@ -657,6 +683,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "source": "file-sizes"
       },
       "nLayers": 26,
+      "physicalLayers": 0,
+      "minBatchedTokens": 0,
       "dModel": 1152,
       "nHeads": 4,
       "nKvHeads": 1,
@@ -699,6 +727,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "source": "file-sizes"
       },
       "nLayers": 26,
+      "physicalLayers": 0,
+      "minBatchedTokens": 0,
       "dModel": 1152,
       "nHeads": 4,
       "nKvHeads": 1,
@@ -741,6 +771,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "source": "safetensors-index"
       },
       "nLayers": 62,
+      "physicalLayers": 0,
+      "minBatchedTokens": 8192,
       "dModel": 5376,
       "nHeads": 32,
       "nKvHeads": 16,
@@ -786,6 +818,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "source": "file-sizes"
       },
       "nLayers": 48,
+      "physicalLayers": 0,
+      "minBatchedTokens": 8192,
       "dModel": 3840,
       "nHeads": 16,
       "nKvHeads": 8,
@@ -856,7 +890,7 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
       "trunkDimsKnown": true,
       "notes": []
     },
-    "sha": "707f0a3b8a3c7ad586ed01e27eafbad8a27dd0f7"
+    "sha": "43c9d014b231474fa7212dbb48a762566c2b255d"
   },
   "google/gemma-4-26b-a4b-it": {
     "facts": {
@@ -873,6 +907,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "source": "safetensors-index"
       },
       "nLayers": 30,
+      "physicalLayers": 0,
+      "minBatchedTokens": 8192,
       "dModel": 2816,
       "nHeads": 16,
       "nKvHeads": 8,
@@ -942,6 +978,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "source": "safetensors-index"
       },
       "nLayers": 60,
+      "physicalLayers": 0,
+      "minBatchedTokens": 8192,
       "dModel": 5376,
       "nHeads": 32,
       "nKvHeads": 16,
@@ -1026,6 +1064,82 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
     },
     "sha": "5bbc2fb1c1b2c611d06e3d9f23c170ba21659d89"
   },
+  "google/gemma-4-e2b": {
+    "facts": {
+      "modelId": "google/gemma-4-E2B",
+      "weights": {
+        "paramCount": 5123178051,
+        "onDiskBytes": 10246621918,
+        "storedDtype": "bfloat16",
+        "quantMethod": "",
+        "expertDtype": "",
+        "elementsByDtype": {
+          "BF16": 5123178051
+        },
+        "source": "file-sizes"
+      },
+      "nLayers": 35,
+      "physicalLayers": 0,
+      "minBatchedTokens": 8192,
+      "dModel": 1536,
+      "nHeads": 8,
+      "nKvHeads": 1,
+      "headDim": 256,
+      "vHeadDim": 256,
+      "kvLatentWidth": 0,
+      "vocabSize": 262144,
+      "intermediateSize": 6144,
+      "nExperts": 0,
+      "layerTypes": [
+        "sliding_attention",
+        "sliding_attention",
+        "sliding_attention",
+        "sliding_attention",
+        "full_attention",
+        "sliding_attention",
+        "sliding_attention",
+        "sliding_attention",
+        "sliding_attention",
+        "full_attention",
+        "sliding_attention",
+        "sliding_attention",
+        "sliding_attention",
+        "sliding_attention",
+        "full_attention",
+        "sliding_attention",
+        "sliding_attention",
+        "sliding_attention",
+        "sliding_attention",
+        "full_attention",
+        "sliding_attention",
+        "sliding_attention",
+        "sliding_attention",
+        "sliding_attention",
+        "full_attention",
+        "sliding_attention",
+        "sliding_attention",
+        "sliding_attention",
+        "sliding_attention",
+        "full_attention",
+        "sliding_attention",
+        "sliding_attention",
+        "sliding_attention",
+        "sliding_attention",
+        "full_attention"
+      ],
+      "slidingWindow": 512,
+      "nResidualStreams": 1,
+      "maxPositionEmbeddings": 131072,
+      "architecture": "Gemma4ForConditionalGeneration",
+      "tiedEmbeddings": true,
+      "derivedDims": [],
+      "kvQuantAlgo": "",
+      "gated": false,
+      "trunkDimsKnown": true,
+      "notes": []
+    },
+    "sha": "433813a669639fd7eaa83155828e9000ed357d53"
+  },
   "huggingfacetb/smollm3-3b": {
     "facts": {
       "modelId": "HuggingFaceTB/SmolLM3-3B",
@@ -1041,6 +1155,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "source": "safetensors-index"
       },
       "nLayers": 36,
+      "physicalLayers": 0,
+      "minBatchedTokens": 0,
       "dModel": 2048,
       "nHeads": 16,
       "nKvHeads": 4,
@@ -1101,7 +1217,7 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "config.json omits head_dim; the key projection in the checkpoint gives 128, so the KV figures are exact rather than derived from hidden_size / heads."
       ]
     },
-    "sha": "a07cc9a04f16550a088caea529712d1d335b0ac1"
+    "sha": "fcdab600285a1a9288ed2b08a38e2499bb9cca79"
   },
   "ibm-granite/granite-3.0-1b-a400m-base": {
     "facts": {
@@ -1118,6 +1234,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "source": "safetensors-index"
       },
       "nLayers": 24,
+      "physicalLayers": 0,
+      "minBatchedTokens": 0,
       "dModel": 1024,
       "nHeads": 16,
       "nKvHeads": 8,
@@ -1158,6 +1276,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "source": "safetensors-index"
       },
       "nLayers": 40,
+      "physicalLayers": 0,
+      "minBatchedTokens": 0,
       "dModel": 2048,
       "nHeads": 32,
       "nKvHeads": 8,
@@ -1199,6 +1319,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "source": "safetensors-index"
       },
       "nLayers": 24,
+      "physicalLayers": 0,
+      "minBatchedTokens": 0,
       "dModel": 2048,
       "nHeads": 32,
       "nKvHeads": 8,
@@ -1247,7 +1369,7 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "config.json omits head_dim; the key projection in the checkpoint gives 64, so the KV figures are exact rather than derived from hidden_size / heads."
       ]
     },
-    "sha": "c1c44ff9fc00db3ebf4516970563f5f383d23670"
+    "sha": "7ed1404fdf502a5446c1b67d4fe1533158d6f2ad"
   },
   "liquidai/lfm2.5-230m": {
     "facts": {
@@ -1264,6 +1386,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "source": "file-sizes"
       },
       "nLayers": 14,
+      "physicalLayers": 0,
+      "minBatchedTokens": 0,
       "dModel": 1024,
       "nHeads": 16,
       "nKvHeads": 8,
@@ -1319,6 +1443,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "source": "safetensors-index"
       },
       "nLayers": 32,
+      "physicalLayers": 0,
+      "minBatchedTokens": 0,
       "dModel": 4096,
       "nHeads": 32,
       "nKvHeads": 8,
@@ -1359,6 +1485,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "source": "safetensors-index"
       },
       "nLayers": 80,
+      "physicalLayers": 0,
+      "minBatchedTokens": 0,
       "dModel": 8192,
       "nHeads": 64,
       "nKvHeads": 8,
@@ -1397,6 +1525,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "source": "safetensors-index"
       },
       "nLayers": 32,
+      "physicalLayers": 0,
+      "minBatchedTokens": 0,
       "dModel": 2560,
       "nHeads": 32,
       "nKvHeads": 32,
@@ -1437,6 +1567,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "source": "safetensors-index"
       },
       "nLayers": 32,
+      "physicalLayers": 0,
+      "minBatchedTokens": 0,
       "dModel": 3072,
       "nHeads": 32,
       "nKvHeads": 32,
@@ -1481,6 +1613,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "source": "safetensors-index"
       },
       "nLayers": 32,
+      "physicalLayers": 0,
+      "minBatchedTokens": 0,
       "dModel": 4096,
       "nHeads": 32,
       "nKvHeads": 8,
@@ -1523,6 +1657,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "source": "safetensors-index"
       },
       "nLayers": 32,
+      "physicalLayers": 0,
+      "minBatchedTokens": 0,
       "dModel": 4096,
       "nHeads": 32,
       "nKvHeads": 8,
@@ -1568,6 +1704,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "source": "safetensors-index"
       },
       "nLayers": 61,
+      "physicalLayers": 0,
+      "minBatchedTokens": 8192,
       "dModel": 7168,
       "nHeads": 64,
       "nKvHeads": 64,
@@ -1593,7 +1731,7 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "config.json omits head_dim, so it was derived as hidden_size / num_attention_heads. Some families set a different value in their model class (gemma-3-12b's is 256 where the division gives 240), and a derived value that is too small UNDER-states the KV cache."
       ]
     },
-    "sha": "4d01dfe0332d63057c186e0b262165819efb6611"
+    "sha": "94b44e57fb4797fde1c1872bed70aef3c93a07f6"
   },
   "moonshotai/kimi-k2.6": {
     "facts": {
@@ -1612,6 +1750,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "source": "safetensors-index"
       },
       "nLayers": 61,
+      "physicalLayers": 0,
+      "minBatchedTokens": 8192,
       "dModel": 7168,
       "nHeads": 64,
       "nKvHeads": 64,
@@ -1643,19 +1783,22 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
     "facts": {
       "modelId": "nvidia/Llama-3.3-70B-Instruct-FP4",
       "weights": {
-        "paramCount": 74831896736,
+        "paramCount": 70553706496,
         "onDiskBytes": 42709045632,
         "storedDtype": "bfloat16",
         "quantMethod": "nvfp4",
         "expertDtype": "",
         "elementsByDtype": {
-          "BF16": 2102665376,
+          "BF16": 2102665536,
+          "F32": 960,
           "F8_E4M3": 4278190080,
           "U8": 34225520640
         },
         "source": "safetensors-index"
       },
       "nLayers": 80,
+      "physicalLayers": 0,
+      "minBatchedTokens": 0,
       "dModel": 8192,
       "nHeads": 64,
       "nKvHeads": 8,
@@ -1694,6 +1837,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "source": "file-sizes"
       },
       "nLayers": 42,
+      "physicalLayers": 0,
+      "minBatchedTokens": 0,
       "dModel": 3136,
       "nHeads": 40,
       "nKvHeads": 8,
@@ -1775,6 +1920,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "source": "file-sizes"
       },
       "nLayers": 12,
+      "physicalLayers": 0,
+      "minBatchedTokens": 0,
       "dModel": 768,
       "nHeads": 12,
       "nKvHeads": 12,
@@ -1806,7 +1953,7 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
     "facts": {
       "modelId": "openai/gpt-oss-20b",
       "weights": {
-        "paramCount": 22109150784,
+        "paramCount": 20914757184,
         "onDiskBytes": 13761264768,
         "storedDtype": "",
         "quantMethod": "mxfp4",
@@ -1818,6 +1965,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "source": "safetensors-index"
       },
       "nLayers": 24,
+      "physicalLayers": 0,
+      "minBatchedTokens": 0,
       "dModel": 2880,
       "nHeads": 64,
       "nKvHeads": 8,
@@ -1881,6 +2030,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "source": "safetensors-index"
       },
       "nLayers": 28,
+      "physicalLayers": 0,
+      "minBatchedTokens": 0,
       "dModel": 3584,
       "nHeads": 28,
       "nKvHeads": 4,
@@ -1924,6 +2075,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "source": "safetensors-index"
       },
       "nLayers": 48,
+      "physicalLayers": 0,
+      "minBatchedTokens": 0,
       "dModel": 2048,
       "nHeads": 32,
       "nKvHeads": 4,
@@ -1962,6 +2115,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "source": "safetensors-index"
       },
       "nLayers": 64,
+      "physicalLayers": 0,
+      "minBatchedTokens": 0,
       "dModel": 5120,
       "nHeads": 64,
       "nKvHeads": 8,
@@ -2000,6 +2155,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "source": "safetensors-index"
       },
       "nLayers": 36,
+      "physicalLayers": 0,
+      "minBatchedTokens": 0,
       "dModel": 2560,
       "nHeads": 32,
       "nKvHeads": 8,
@@ -2038,6 +2195,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "source": "safetensors-index"
       },
       "nLayers": 36,
+      "physicalLayers": 0,
+      "minBatchedTokens": 0,
       "dModel": 4096,
       "nHeads": 32,
       "nKvHeads": 8,
@@ -2076,6 +2235,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "source": "safetensors-index"
       },
       "nLayers": 48,
+      "physicalLayers": 0,
+      "minBatchedTokens": 0,
       "dModel": 2048,
       "nHeads": 16,
       "nKvHeads": 2,
@@ -2099,6 +2260,72 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
     },
     "sha": "9c7f2fbe84465e40164a94cc16cd30b6999b0cc7"
   },
+  "qwen/qwen3.5-0.8b": {
+    "facts": {
+      "modelId": "Qwen/Qwen3.5-0.8B",
+      "weights": {
+        "paramCount": 873438784,
+        "onDiskBytes": 1746882752,
+        "storedDtype": "bfloat16",
+        "quantMethod": "",
+        "expertDtype": "",
+        "elementsByDtype": {
+          "BF16": 873436192,
+          "F32": 2592
+        },
+        "source": "safetensors-index"
+      },
+      "nLayers": 24,
+      "physicalLayers": 0,
+      "minBatchedTokens": 8192,
+      "dModel": 1024,
+      "nHeads": 8,
+      "nKvHeads": 2,
+      "headDim": 256,
+      "vHeadDim": 256,
+      "kvLatentWidth": 0,
+      "vocabSize": 248320,
+      "intermediateSize": 3584,
+      "nExperts": 0,
+      "layerTypes": [
+        "linear_attention",
+        "linear_attention",
+        "linear_attention",
+        "full_attention",
+        "linear_attention",
+        "linear_attention",
+        "linear_attention",
+        "full_attention",
+        "linear_attention",
+        "linear_attention",
+        "linear_attention",
+        "full_attention",
+        "linear_attention",
+        "linear_attention",
+        "linear_attention",
+        "full_attention",
+        "linear_attention",
+        "linear_attention",
+        "linear_attention",
+        "full_attention",
+        "linear_attention",
+        "linear_attention",
+        "linear_attention",
+        "full_attention"
+      ],
+      "slidingWindow": null,
+      "nResidualStreams": 1,
+      "maxPositionEmbeddings": 262144,
+      "architecture": "Qwen3_5ForConditionalGeneration",
+      "tiedEmbeddings": true,
+      "derivedDims": [],
+      "kvQuantAlgo": "",
+      "gated": false,
+      "trunkDimsKnown": true,
+      "notes": []
+    },
+    "sha": "2fc06364715b967f1860aea9cf38778875588b17"
+  },
   "qwen/qwen3.6-27b": {
     "facts": {
       "modelId": "Qwen/Qwen3.6-27B",
@@ -2114,6 +2341,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "source": "safetensors-index"
       },
       "nLayers": 64,
+      "physicalLayers": 0,
+      "minBatchedTokens": 8192,
       "dModel": 5120,
       "nHeads": 24,
       "nKvHeads": 4,
@@ -2200,7 +2429,7 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
       "trunkDimsKnown": true,
       "notes": []
     },
-    "sha": "6a9e13bd6fc8f0983b9b99948120bc37f49c13e9"
+    "sha": "1cda14dd71a3f47115850eb790f416f165da1cb5"
   },
   "qwen/qwen3.6-35b-a3b": {
     "facts": {
@@ -2217,6 +2446,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "source": "safetensors-index"
       },
       "nLayers": 40,
+      "physicalLayers": 0,
+      "minBatchedTokens": 8192,
       "dModel": 2048,
       "nHeads": 16,
       "nKvHeads": 2,
@@ -2279,7 +2510,7 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
       "trunkDimsKnown": true,
       "notes": []
     },
-    "sha": "995ad96eacd98c81ed38be0c5b274b04031597b0"
+    "sha": "345d467b117d1fd5eda9b879a5988de9ae5f47a7"
   },
   "qwen/qwen3.8-27b": {
     "facts": {
@@ -2296,6 +2527,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "source": "safetensors-index"
       },
       "nLayers": 64,
+      "physicalLayers": 0,
+      "minBatchedTokens": 8192,
       "dModel": 5120,
       "nHeads": 24,
       "nKvHeads": 4,
@@ -2382,7 +2615,7 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
       "trunkDimsKnown": true,
       "notes": []
     },
-    "sha": "1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0"
+    "sha": "37561816e66b5b9153b1b64c10968c18c1e6f4a0"
   },
   "redhatai/meta-llama-3.1-8b-instruct-fp8": {
     "facts": {
@@ -2400,6 +2633,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "source": "safetensors-index"
       },
       "nLayers": 32,
+      "physicalLayers": 0,
+      "minBatchedTokens": 0,
       "dModel": 4096,
       "nHeads": 32,
       "nKvHeads": 8,
@@ -2423,7 +2658,54 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "config.json omits head_dim; the key projection in the checkpoint gives 128, so the KV figures are exact rather than derived from hidden_size / heads."
       ]
     },
-    "sha": "870a1177ed082c0ba5dbefd62573ab8f91803f6a"
+    "sha": "5bbe28ab517619a8766527ab71c5df1f6f162f1d"
+  },
+  "thinkingmachines/inkling-2-mini": {
+    "facts": {
+      "modelId": "thinkingmachines/Inkling-2-Mini",
+      "weights": {
+        "paramCount": 26388646440,
+        "onDiskBytes": 19525870752,
+        "storedDtype": "bfloat16",
+        "quantMethod": "modelopt",
+        "expertDtype": "",
+        "elementsByDtype": {
+          "BF16": 1927217664,
+          "F32": 247848,
+          "F8_E4M3": 4076863488,
+          "U8": 20384317440
+        },
+        "source": "safetensors-index"
+      },
+      "nLayers": 48,
+      "physicalLayers": 24,
+      "minBatchedTokens": 8192,
+      "dModel": 2304,
+      "nHeads": 24,
+      "nKvHeads": 8,
+      "headDim": 128,
+      "vHeadDim": 128,
+      "kvLatentWidth": 0,
+      "vocabSize": 201024,
+      "intermediateSize": 1152,
+      "nExperts": 128,
+      "layerTypes": null,
+      "slidingWindow": null,
+      "nResidualStreams": 1,
+      "maxPositionEmbeddings": 0,
+      "architecture": "Inkling2LoopForConditionalGeneration",
+      "tiedEmbeddings": true,
+      "derivedDims": [
+        "max_position_embeddings"
+      ],
+      "kvQuantAlgo": "",
+      "gated": false,
+      "trunkDimsKnown": true,
+      "notes": [
+        "config.json omits max_position_embeddings, so the model's advertised context is unknown and a max_model_len has to be chosen rather than defaulted."
+      ]
+    },
+    "sha": "5703cc202c340ac1bfcaa761345d5fd4cfc1d21c"
   },
   "zai-org/glm-4-9b-0414": {
     "facts": {
@@ -2440,6 +2722,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "source": "safetensors-index"
       },
       "nLayers": 40,
+      "physicalLayers": 0,
+      "minBatchedTokens": 0,
       "dModel": 4096,
       "nHeads": 32,
       "nKvHeads": 2,

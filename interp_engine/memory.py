@@ -39,6 +39,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import subprocess
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
@@ -687,6 +688,45 @@ _INDEX_TAGS: frozenset[str] = frozenset({"I64", "U64"})
 #: report 8.9e9 weights it does not have -- every tensor carrying the tag is named ``.scale``.
 _SCALE_TAGS: frozenset[str] = frozenset({"F8_E8M0"})
 
+#: Names of the tensors a quantized checkpoint keeps *beside* its weights: scales, zero points, the
+#: shape a packed tensor unpacks to, calibration ranges. Matched on exact endings, because models have
+#: real parameters with "scale" in their names (gemma's ``per_dim_scale``, ``logit_scale``, DeepSeek
+#: V4's ``hc_attn_scale``). Covers compressed-tensors, ModelOpt FP8/NVFP4, block-fp8 and bitsandbytes;
+#: mirrored by ``QUANT_METADATA`` in ``visualizer-web/lib/hub.ts``.
+_QUANT_METADATA = re.compile(
+    r"(?:^|[._])weight_(?:scale(?:_2|_inv)?|global_scale|zero_point|shape|g_idx|amax|outer_scale_denominator)$"
+    r"|(?:^|\.)(?:(?:input|output)_(?:scale|global_scale|zero_point)|[qkv]_(?:scale|zero_point))$"
+    r"|(?:^|\.)weight\.(?:absmax|quant_map|nested_absmax|nested_quant_map|quant_state\..+)$"
+    r"|(?:^|\.)(?:SCB|weight_format)$"
+)
+
+#: Metadata endings too plain to trust alone, and the packed payload that has to sit beside them:
+#: GPTQ/AWQ's ``scales`` next to ``qweight``, MXFP4's ``*_scales`` next to ``*_blocks``.
+_QUANT_METADATA_BESIDE: tuple[tuple[str, str], ...] = (
+    (".scales", ".qweight"),
+    (".qzeros", ".qweight"),
+    (".g_idx", ".qweight"),
+    ("_scales", "_blocks"),
+)
+
+
+def quant_metadata_by_dtype(tensors: dict[str, tuple[str, int]]) -> dict[str, int]:
+    """Elements per dtype held by quantization metadata rather than by parameters.
+
+    ``tensors`` maps each tensor name to its safetensors dtype tag and element count. Only meaningful
+    on a quantized checkpoint: a dense one has no such tensors, so the caller asks only when a scheme
+    is known.
+    """
+    found: dict[str, int] = {}
+    for name, (tag, count) in tensors.items():
+        if _QUANT_METADATA.search(name) or any(
+            name.endswith(ending) and name.removesuffix(ending) + payload in tensors
+            for ending, payload in _QUANT_METADATA_BESIDE
+        ):
+            found[tag] = found.get(tag, 0) + count
+    return found
+
+
 #: Bytes per logical parameter for each quantization scheme, i.e. what one weight really occupies
 #: once unpacked from its container. Keyed on substrings of ``quant_method``.
 _SCHEME_WIDTH: tuple[tuple[tuple[str, ...], float], ...] = (
@@ -861,8 +901,11 @@ def logical_param_count(elements_by_dtype: dict[str, int], quant_method: str = "
 
     That error matters in exactly one place and it matters a lot: the size the checkpoint becomes when
     transformers cannot find its kernels and *silently* dequantizes to bf16. Priced off stored
-    elements it looks like 22 GiB; priced off logical parameters it is ~41 GiB, which is the
-    documented figure and the difference between a 48 GiB card and an 80 GiB one.
+    elements it looks like 22 GiB; priced off logical parameters it is ~39 GiB, which is the
+    difference between a 24 GiB card and a 48 GiB one.
+
+    The counts passed in should leave out the scheme's own scales and zero points, which are not
+    parameters either; :func:`quant_metadata_by_dtype` finds them by tensor name.
 
     ``expert_dtype`` is what a byte container holds on a **mixed-precision** checkpoint, and without
     it the unpacking silently does not happen. DeepSeek-V4-Flash declares ``quant_method: fp8`` and
@@ -931,6 +974,9 @@ class WeightBytes:
     #: Stored elements per safetensors dtype tag, straight from the headers. For a packed checkpoint
     #: these are containers rather than parameters; :func:`logical_param_count` unpacks them.
     elements_by_dtype: dict[str, int] = field(default_factory=dict)
+    #: The part of ``elements_by_dtype`` that is quantization metadata -- scales, zero points, shapes --
+    #: and so counts toward the bytes on disk but not toward ``param_count``.
+    quant_metadata_by_dtype: dict[str, int] = field(default_factory=dict)
     #: Which rung of the ladder produced this: ``safetensors-metadata``, ``safetensors-index``,
     #: ``file-sizes``, ``config-count`` or ``dense-guess``. The last two are lower bounds.
     source: str = ""
@@ -954,8 +1000,8 @@ class WeightBytes:
           eagerly at the default therefore costs ``param_count x 4`` -- double the file size. An
           estimator that returns on-disk bytes says a 12B model fits a 24 GiB card, and it does not.
         - A quantized checkpoint asked for at a float dtype **dequantizes**. gpt-oss-20b is 12.8 GiB
-          of MXFP4 on disk and ~41 GiB once transformers expands it to bf16, which is the difference
-          between fitting a 48 GiB card and needing an 80 GiB one. transformers also does this
+          of MXFP4 on disk and ~39 GiB once transformers expands it to bf16, which is the difference
+          between fitting a 24 GiB card and needing a 48 GiB one. transformers also does this
           *silently*, by warning, whenever the ``kernels`` Triton path is unavailable -- so the same
           arithmetic prices the accident as well as the request.
 
@@ -967,7 +1013,7 @@ class WeightBytes:
         same argument sets the **activation** dtype and the weights stay packed -- a quantized
         checkpoint served by vLLM costs its file size whatever dtype was requested. Four live
         Neuronpedia pods pass ``--model_dtype bfloat16`` against MXFP4 and FP8 checkpoints for exactly
-        that reason, and pricing them as dequantized put gpt-oss-20b at 41.18 GiB instead of 12.82,
+        that reason, and pricing them as dequantized put gpt-oss-20b at 38.96 GiB instead of 12.82,
         which reads as "does not fit an A40" for a configuration that fits it comfortably.
 
         Default True because it is the pessimistic reading, and because the accident this function
@@ -1300,6 +1346,7 @@ def _hub_weight_bytes(hf_model_id: str, token: str | None) -> WeightBytes | None
 
     param_count = 0
     by_dtype: dict[str, int] = {}
+    metadata: dict[str, int] = {}
     source = ""
     with _no_progress_bars():
         try:
@@ -1307,6 +1354,13 @@ def _hub_weight_bytes(hf_model_id: str, token: str | None) -> WeightBytes | None
             by_dtype = {str(k): int(v) for k, v in (meta.parameter_count or {}).items()}
             param_count = sum(by_dtype.values())
             source = "safetensors-metadata"
+            metadata = quant_metadata_by_dtype(
+                {
+                    name: (str(tensor.dtype), int(tensor.parameter_count))
+                    for shard in meta.files_metadata.values()
+                    for name, tensor in shard.tensors.items()
+                }
+            )
         except Exception:
             param_count = 0
 
@@ -1363,6 +1417,7 @@ def _hub_weight_bytes(hf_model_id: str, token: str | None) -> WeightBytes | None
         param_count=param_count,
         on_disk_bytes=on_disk,
         elements_by_dtype=by_dtype,
+        quant_metadata_by_dtype=metadata,
         source=source or "hub",
     )
 
@@ -1401,11 +1456,9 @@ def weight_bytes(
 
     if resolved is not None:
         # Only now, with the scheme known, can the header's element counts be turned into parameters.
-        logical = (
-            logical_param_count(resolved.elements_by_dtype, method, experts)
-            if resolved.elements_by_dtype
-            else resolved.param_count
-        )
+        metadata = resolved.quant_metadata_by_dtype if method else {}
+        payload = {tag: count - metadata.get(tag, 0) for tag, count in resolved.elements_by_dtype.items()}
+        logical = logical_param_count(payload, method, experts) if resolved.elements_by_dtype else resolved.param_count
         return WeightBytes(
             param_count=logical or resolved.param_count,
             on_disk_bytes=resolved.on_disk_bytes,
@@ -1413,6 +1466,7 @@ def weight_bytes(
             quant_method=method,
             expert_dtype=experts,
             elements_by_dtype=resolved.elements_by_dtype,
+            quant_metadata_by_dtype=metadata,
             source=resolved.source,
         )
 

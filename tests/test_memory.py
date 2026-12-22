@@ -8,6 +8,7 @@ measured are quoted in the assertions that were calibrated against them.
 
 from __future__ import annotations
 
+import math
 import types
 
 import pytest
@@ -159,24 +160,130 @@ def test_eager_float32_default_doubles_a_bf16_checkpoint():
 
 
 def test_mxfp4_logical_param_count_unpacks_the_containers():
-    """gpt-oss-20b's real header counts. Reading U8 as one parameter per byte under-states it by 45%."""
-    elements = {"BF16": 1_804_459_584, "U8": 10_152_345_600}
-    assert mem.logical_param_count(elements, "") == 11_956_805_184
-    logical = mem.logical_param_count(elements, "mxfp4")
-    assert logical == pytest.approx(22.1e9, rel=0.01)
+    """gpt-oss-20b's real header counts, block scales aside. U8 at one a byte under-states it by 46%."""
+    elements = {"BF16": 1_804_459_584, "U8": 9_555_148_800}
+    assert mem.logical_param_count(elements, "") == 11_359_608_384
+    # To the parameter, what the same model holds as an unquantized bf16 checkpoint.
+    assert mem.logical_param_count(elements, "mxfp4") == 20_914_757_184
+
+
+def _hub_repo(monkeypatch, tensors: dict[str, tuple[str, list[int]]], on_disk: int) -> None:
+    """Serve one single-shard repo's header and size, with no network."""
+    import huggingface_hub
+
+    infos = {name: types.SimpleNamespace(dtype=tag, parameter_count=math.prod(s)) for name, (tag, s) in tensors.items()}
+    counts: dict[str, int] = {}
+    for info in infos.values():
+        counts[info.dtype] = counts.get(info.dtype, 0) + info.parameter_count
+    repo = types.SimpleNamespace(
+        parameter_count=counts, files_metadata={"model.safetensors": types.SimpleNamespace(tensors=infos)}
+    )
+    shard = types.SimpleNamespace(rfilename="model.safetensors", size=on_disk)
+
+    def missing(*args, **kwargs):
+        raise FileNotFoundError
+
+    monkeypatch.setattr(huggingface_hub, "get_safetensors_metadata", lambda *a, **k: repo)
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", missing)
+    monkeypatch.setattr(
+        huggingface_hub,
+        "HfApi",
+        lambda: types.SimpleNamespace(model_info=lambda *a, **k: types.SimpleNamespace(siblings=[shard])),
+    )
+
+
+@pytest.mark.parametrize(
+    ("quantization_config", "packed", "params"),
+    [
+        pytest.param(
+            {"quant_method": "compressed-tensors", "config_groups": {"g": {"weights": {"num_bits": 4, "type": "int"}}}},
+            {
+                "q_proj.weight_packed": ("I32", [64, 8]),
+                "q_proj.weight_scale": ("BF16", [64, 2]),
+                "q_proj.weight_zero_point": ("I8", [64, 2]),
+                "q_proj.weight_shape": ("I64", [2]),
+            },
+            64 * 64,
+            id="compressed-tensors",
+        ),
+        pytest.param(
+            {"quant_method": "nvfp4"},
+            {
+                "q_proj.weight": ("U8", [64, 32]),
+                "q_proj.weight_scale": ("F8_E4M3", [64, 4]),
+                "q_proj.weight_scale_2": ("F32", []),
+                "q_proj.input_scale": ("F32", []),
+                "k_proj.k_scale": ("F32", []),
+            },
+            64 * 64,
+            id="nvfp4",
+        ),
+        pytest.param(
+            {"quant_method": "fp8"},
+            {"q_proj.weight": ("F8_E4M3", [64, 64]), "q_proj.weight_scale_inv": ("F32", [1, 1])},
+            64 * 64,
+            id="fp8",
+        ),
+        pytest.param(
+            {"quant_method": "mxfp4"},
+            {"experts.up_proj_blocks": ("U8", [64, 2, 16]), "experts.up_proj_scales": ("U8", [64, 2])},
+            64 * 64,
+            id="mxfp4",
+        ),
+        pytest.param(
+            {"quant_method": "gptq"},
+            {
+                "q_proj.qweight": ("I32", [8, 64]),
+                "q_proj.qzeros": ("I32", [1, 8]),
+                "q_proj.scales": ("F16", [1, 64]),
+                "q_proj.g_idx": ("I32", [64]),
+            },
+            64 * 64,
+            id="gptq",
+        ),
+    ],
+)
+def test_quantization_metadata_is_not_counted_as_parameters(monkeypatch, quantization_config, packed, params):
+    """Scales, zero points and shapes take disk space but are not parameters.
+
+    The dense tensors are real parameters whose names merely contain "scale", and all of them count.
+    """
+    dense = {
+        "embed_tokens.weight": ("BF16", [100, 64]),
+        "logit_scale": ("BF16", []),
+        "audio.self_attn.per_dim_scale": ("BF16", [128]),
+        "layers.0.hc_attn_scale": ("F32", [3]),
+        "attn.q_l2_clip.scale": ("BF16", [24, 128]),
+        "vision.token_scales": ("BF16", [7]),
+        "vision.pool.scales": ("BF16", [5]),
+    }
+    _hub_repo(monkeypatch, {**dense, **packed}, on_disk=12_345)
+    config = types.SimpleNamespace(quantization_config=quantization_config, dtype="bfloat16")
+    weights = mem.weight_bytes(config=config, hf_model_id="test/quantized")
+    assert weights.param_count == params + 100 * 64 + 1 + 128 + 3 + 24 * 128 + 7 + 5
+    # The raw header counts and the bytes on disk still include the metadata.
+    assert weights.stored_elements == sum(math.prod(s) for _, s in {**dense, **packed}.values())
+    assert weights.on_disk_bytes == 12_345
+
+
+def test_a_dense_checkpoint_counts_every_tensor(monkeypatch):
+    """Without a scheme there is no quantization metadata, whatever a tensor is called."""
+    _hub_repo(monkeypatch, {"proj.weight": ("BF16", [8, 8]), "proj.weight_scale": ("BF16", [8])}, on_disk=144)
+    config = types.SimpleNamespace(quantization_config=None, dtype="bfloat16")
+    assert mem.weight_bytes(config=config, hf_model_id="test/dense").param_count == 72
 
 
 def test_quantized_checkpoint_prices_both_native_and_dequantized():
-    """The MXFP4 trap as arithmetic: 12.8 GiB served natively, ~41 GiB if the kernels are missing."""
+    """The MXFP4 trap as arithmetic: 12.8 GiB served natively, ~39 GiB if the kernels are missing."""
     weights = mem.WeightBytes(
-        param_count=22_109_150_784,
+        param_count=20_914_757_184,
         on_disk_bytes=int(12.82 * GIB),
         stored_dtype="bfloat16",
         quant_method="mxfp4",
     )
     assert weights.bytes_for_load("auto") == int(12.82 * GIB)
-    assert weights.bytes_for_load("bfloat16") / GIB == pytest.approx(41.2, abs=0.2)
-    assert (weights.dequantized_bytes() or 0) / GIB == pytest.approx(41.2, abs=0.2)
+    assert weights.bytes_for_load("bfloat16") / GIB == pytest.approx(38.96, abs=0.01)
+    assert (weights.dequantized_bytes() or 0) / GIB == pytest.approx(38.96, abs=0.01)
 
 
 def test_fp8_scales_beside_a_packed_payload_are_not_unpacked_as_weights():
@@ -303,23 +410,23 @@ def test_vllm_reads_dtype_as_an_activation_dtype_and_keeps_quantized_weights_pac
     To transformers `dtype` is what the weights are materialized in; to vLLM it is the activation
     dtype, and a quantized checkpoint stays packed. Four Neuronpedia pods pass
     `--model_dtype bfloat16` against MXFP4 and FP8 checkpoints for that reason. Pricing them as
-    dequantized put gpt-oss-20b at 41.2 GiB rather than 12.8 -- "does not fit an A40" for a
+    dequantized put gpt-oss-20b at 39.0 GiB rather than 12.8 -- "does not fit an A40" for a
     configuration that fits comfortably.
     """
     gpt_oss = mem.WeightBytes(
-        param_count=22_109_150_784, on_disk_bytes=int(12.82 * GIB), quant_method="mxfp4", stored_dtype="bfloat16"
+        param_count=20_914_757_184, on_disk_bytes=int(12.82 * GIB), quant_method="mxfp4", stored_dtype="bfloat16"
     )
     assert gpt_oss.bytes_for_load("bfloat16", dequantizes=False) == int(12.82 * GIB)
-    assert gpt_oss.bytes_for_load("bfloat16", dequantizes=True) / GIB == pytest.approx(41.2, abs=0.2)
+    assert gpt_oss.bytes_for_load("bfloat16", dequantizes=True) / GIB == pytest.approx(38.96, abs=0.01)
 
     # And the estimator picks the reading by backend rather than making the caller remember.
-    model = facts(param_count=22_109_150_784, quant_method="mxfp4", on_disk_bytes=int(12.82 * GIB))
+    model = facts(param_count=20_914_757_184, quant_method="mxfp4", on_disk_bytes=int(12.82 * GIB))
     vllm = mem.estimate(model, A40, mem.WorkloadSpec(backend="vllm", dtype="bfloat16", max_model_len=4096))
     eager = mem.estimate(model, A40, mem.WorkloadSpec(backend="eager", dtype="bfloat16", seq_len=1024))
     vllm_weights, eager_weights = vllm.term("weights"), eager.term("weights")
     assert vllm_weights is not None and eager_weights is not None
     assert vllm_weights.bytes == int(12.82 * GIB)
-    assert eager_weights.bytes / GIB == pytest.approx(41.2, abs=0.2)
+    assert eager_weights.bytes / GIB == pytest.approx(38.96, abs=0.01)
 
     # An unquantized checkpoint is unaffected: there the dtype really does set the weight width.
     dense = mem.WeightBytes(param_count=8_000_000_000, on_disk_bytes=16_000_000_000, stored_dtype="bfloat16")
@@ -1212,7 +1319,7 @@ def test_known_dims_still_price_the_kv_cache_normally():
 
 def test_estimate_warns_when_a_card_will_dequantize_silently():
     """The gpt-oss trap: a warning with the two numbers in it, not just a caution."""
-    model = facts(param_count=22_109_150_784, quant_method="mxfp4", on_disk_bytes=int(12.82 * GIB))
+    model = facts(param_count=20_914_757_184, quant_method="mxfp4", on_disk_bytes=int(12.82 * GIB))
     t4 = mem.GPUS["Tesla T4"]
     old = mem.GpuSpec(**{**vars(t4), "compute_capability": (7, 0)})
     est = mem.estimate(model, old, mem.WorkloadSpec(backend="vllm", dtype="auto"))

@@ -408,6 +408,7 @@ export const CALIBRATION = {
   "cuda_context_gib": 0.6,
   "vllm_overshoot_gib": 0.6,
   "quant_on_load_gib": 0.3,
+  "eager_profile_peak_gib": 1.7,
   "frag_fraction": 0.04,
   "graph_pool_gib": 3.0,
   "eager_workspace_gib": 0.5,
