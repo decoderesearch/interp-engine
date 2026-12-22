@@ -12,6 +12,7 @@ The static set is chosen at engine build and carried into the worker process via
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -34,7 +35,7 @@ from interp_engine.vllm_capture._hooks import (
     returns_full_residual,
     value_columns,
 )
-from interp_engine.vllm_capture._payload import attn_payload_key, decode_capture_payload, encode_tensor_payload
+from interp_engine.vllm_capture._payload import attn_payload_key, decode_capture_payload, encode_payload_dict
 from interp_engine.vllm_capture._tp import gather_attn_role, gather_capture, raise_if_any_rank_failed
 from interp_engine.vllm_capture._tree import (
     _INPUT_POINTS,
@@ -50,7 +51,21 @@ from interp_engine.vllm_capture._tree import (
     resolve_capture_module,
     scale_capture,
 )
-from interp_engine.vllm_capture.loop import current_visit, layer_at, looped_resid_write_reason, visit_of
+from interp_engine.vllm_capture.loop import (
+    current_visit,
+    layer_at,
+    loop_final_tap,
+    looped_resid_write_reason,
+    visit_of,
+)
+from interp_engine.vllm_capture.moe_experts import (
+    ExpertDecomposition,
+    ExpertWrite,
+    adapter_for,
+    block_inputs,
+    find_moe_block,
+    require,
+)
 from interp_engine.vllm_capture.static_program import StaticWriteProgram
 
 #: Post-RoPE q/k/v at ``self_attn.attn``. Not a public capture point; ``capture_attention``
@@ -97,51 +112,116 @@ _CAPTURE_SIZES = (16384, 8192, 4096, 2048, 1024)
 DECODE_ONLY_GRAPHS = "FULL_DECODE_ONLY"
 
 
-def decode_only_graphs_reason(layer_types: Sequence[str] | None, n_layers: int) -> str | None:
+#: Block kinds outside the canonical vocabulary whose family breaks the graph inside its own vLLM model
+#: file, measured correct under static's breakable graphs: Inkling 2's ``hybrid_sliding`` (see
+#: :func:`decode_only_graphs_reason`). They are not pinned to decode-only graphs.
+MODEL_BREAKS_LAYER_KINDS = frozenset({"hybrid_sliding"})
+
+#: Recurrent block kinds whose vLLM ops break the graph during capture, measured correct under static's
+#: breakable graphs, so they are not pinned to decode-only graphs (see :func:`decode_only_graphs_reason`):
+#: ``linear_attention`` (transformers' name for GatedDeltaNet on Qwen3.5 and OLMo-hybrid, and for the
+#: Mamba2 mixer on Granite-4.0-H, Nemotron-H and Zamba2), ``mamba2`` (the legacy spelling of that
+#: mixer), and ``conv`` / ``short_conv`` (LFM2's short convolution). The historical name is kept for
+#: callers; read it as "recurrent kinds exempt from the pin".
+BROKEN_RECURRENT_LAYER_KINDS = frozenset({"linear_attention", "mamba2", "conv", "short_conv"})
+
+#: ``layer_types`` values that name a block with no sequence mixer at all -- Nemotron-H's MLP-only and
+#: MoE-only blocks -- so no recurrent state to capture wrong. :func:`is_linear_attention_layer` counts
+#: them as "no softmax attention", which is right for ``attn_probs`` and says nothing about graphs.
+NO_MIXER_LAYER_KINDS = frozenset({"mlp", "moe"})
+
+#: Architectures whose recurrent mixer is vLLM's Mamba v1 ``mamba_mixer``, which has no eager break
+#: inside breakable graphs. transformers 5 writes their Mamba blocks as ``linear_attention``, the same
+#: kind as the measured mixers above, so the kind alone cannot keep them pinned: these are pinned by
+#: name. vLLM 0.35 no longer serves any of them (removed in 0.34), so this is the guard for a vLLM that
+#: brings one back.
+MAMBA_V1_ARCHITECTURES = frozenset({"JambaForCausalLM", "MambaForCausalLM", "FalconMambaForCausalLM"})
+
+
+def decode_only_graphs_reason(
+    layer_types: Sequence[str] | None, n_layers: int, architecture: str | None = None
+) -> str | None:
     """Why this trunk must capture graphs for decode only under static, or None.
 
-    Answers for an unrecognized block kind too, not just a known-recurrent one. Upstream maintains
-    breakable-graph correctness where it needs it: the shared softmax op carries an eager break, and
-    each family vLLM auto-enables the flag for (DeepSeek-V4, Kimi-K3, Inkling, MiniMax-M3) breaks in
-    its own model file, while the *shared* recurrent layers everyone else uses -- ``mamba_mixer``,
-    ``mamba_mixer2``, ``short_conv``, ``linear_attention``, ``qwen_gdn_attention_core``,
-    ``olmo_hybrid_gdn_full_forward`` -- carry none. So a new recurrent family arrives corrupt by
-    default, and ``is_linear_attention_layer`` reports an unknown kind as *attention* so that such a
-    family still loads. That default is right for indexing attention probabilities and wrong here, so
-    an unclassified kind is pinned as well: the cost of pinning is a slower prefill, and the cost of
-    not pinning is a wrong answer nothing warns about.
+    Static needs graph replay with torch.compile off (:func:`apply_breakable_env`). A recurrent op that
+    reads per-request state from the forward context has to run as an eager break inside such a graph
+    (``eager_break_during_capture``); captured whole, its capture-time branches and state addressing
+    are frozen into the graph and replayed for every later step. Where vLLM gives an op that break,
+    static keeps vLLM's graphs; where it does not, or where the kind is one this engine cannot
+    classify, prefill runs eagerly and only decode replays graphs (``FULL_DECODE_ONLY``). The cost of
+    pinning is a slower prefill; the cost of not pinning is a wrong answer nothing warns about.
 
-    Static needs graph replay with torch.compile off (:func:`apply_breakable_env`), and in that one
-    configuration vLLM computes a linear-attention trunk's **prefill** wrongly. Measured on
-    ``Qwen/Qwen3.5-0.8B`` (24 layers, 18 GatedDeltaNet to 6 softmax): greedy continuations come back
-    as unrelated text, and every captured point is uncorrelated with the hooked column at every
-    layer, layer 0 included, with plausible per-layer norms -- a whole wrong forward rather than a
-    bad tap.
+    **GatedDeltaNet (``linear_attention``) is not pinned.** Before vLLM 0.35 its Qwen ops carried no
+    break, and ``Qwen/Qwen3.5-0.8B`` (24 layers, 18 GatedDeltaNet to 6 softmax) came back as a whole
+    wrong forward under breakable ``PIECEWISE`` graphs: unrelated greedy text, and every captured point
+    uncorrelated with the hooked column at every layer, layer 0 included -- reproduced on plain
+    ``vllm.LLM`` with nothing of this package in the process (vllm-project/vllm#54361 is the fix).
+    vLLM 0.35, which this package pins, wraps every Qwen GDN op (and the Kimi, OLMo-hybrid and Bailing
+    ones) in that break and turns breakable graphs on for Qwen3.5 itself. Measured there on
+    Qwen3.5-0.8B (RTX PRO 6000): breakable ``PIECEWISE`` and ``FULL_AND_PIECEWISE`` give vLLM's own
+    default prompt logprobs bit for bit at all 69 prompt lengths from 1 to 1000; static with graphs
+    reads ``resid_post`` on GatedDeltaNet and softmax layers bit for bit against a hooked step padded
+    to the same rows, at 1-300 tokens (``tests/test_linear_attention_static_gpu.py``, which fails if
+    a later vLLM brings the bug back).
 
-    None of that is ours. Plain ``vllm.LLM`` with ``VLLM_USE_BREAKABLE_CUDAGRAPH=1``, no static set
-    and nothing of this package in the process, reproduces the same two continuations byte for byte;
-    the same engine with torch.compile left on is correct; so is ``enforce_eager=True``. Of the graph
-    modes, ``PIECEWISE`` is also wrong and ``FULL_DECODE_ONLY`` is correct, which places it in graph
-    capture of the mixed prefill-decode path.
+    **Mamba2 and short-conv hybrids are not pinned either.** vLLM 0.35 breaks ``mamba_mixer2`` and
+    ``short_conv``, and with the pin forced off static's ``resid_post`` on recurrent and softmax layers
+    is the hooked step padded to the same rows bit for bit at every prompt length 1-300, on an RTX 5090
+    (``tests/test_hybrid_static_gpu.py``): ``LiquidAI/LFM2-350M`` (``conv``),
+    ``tiiuae/Falcon-H1-0.5B-Base`` (a Mamba2 mixer beside attention in every ``hybrid`` layer),
+    ``ibm-granite/granite-4.0-h-350m`` and ``nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16`` (Mamba2, written
+    ``linear_attention``), and ``allenai/Olmo-Hybrid-7B`` (OLMo's GatedDeltaNet). Nemotron-H's MLP-only
+    blocks (``mlp``, :data:`NO_MIXER_LAYER_KINDS`) have no mixer to pin for. The exemption is by kind,
+    so it also covers families on these kinds that were not measured here (Qwen3-Next, Zamba2,
+    Kimi-Linear, Bailing-linear); every recurrent mixer vLLM 0.35 still serves -- the GatedDeltaNet and
+    KDA variants, ``mamba_mixer2``, ``short_conv`` and Bailing's linear attention -- carries the break.
 
-    Running prefill eagerly costs nothing that matters here: the static wraps are ordinary PyTorch
+    **Still pinned:** Mamba v1 (``mamba_mixer``, which vLLM does not break) -- by architecture,
+    :data:`MAMBA_V1_ARCHITECTURES`, because transformers names its blocks ``linear_attention`` too --
+    and by kind ``mamba`` and ``recurrent`` (RecurrentGemma), which are unmeasured; and any kind this
+    engine cannot classify, since ``is_linear_attention_layer`` reports an unknown kind as attention so
+    that its family still loads.
+
+    Inkling 2 is not pinned. Its ``hybrid_sliding`` blocks carry short convolutions, but vLLM marks
+    Inkling breakable and breaks inside its own model file, and PIECEWISE static on Inkling-2-Mini
+    (vLLM 0.35, RTX PRO 6000) gives the same numbers as plain ``vllm.LLM`` with its default graphs,
+    digit for digit, at every prompt length 1-64 (:data:`MODEL_BREAKS_LAYER_KINDS`). Neither matches a
+    single-request ``enforce_eager=True`` run at about half those lengths, by 3.5-8.5% on
+    ``resid_post`` at the last visit: Inkling's prefill is not batch-invariant. A graph pads the step to
+    its captured row count, some of Inkling's GEMMs round differently with the row count (on H100,
+    cuBLAS in the attention output projection; SM120 switches from a small-M kernel to cuBLAS above 16
+    rows), and the looped trunk runs every layer twice, which amplifies it. Eager with a second prompt
+    filling the step to the same row count gives the graphed numbers bit for bit
+    (vllm-project/vllm#75497). That is ordinary vLLM behaviour on any batch, so static keeps vLLM's
+    graphs on Inkling, as on every other softmax trunk; results independent of the batch need
+    batch-invariant kernels (``VLLM_BATCH_INVARIANT=1``; the SM120 support is vllm-project/vllm#70529
+    and #70471, open).
+
+    Running a pinned prefill eagerly costs little: the static wraps are ordinary PyTorch
     (``add_eager``), so they still fire, capture reads a prefill anyway, and decode -- where replay is
     the throughput win -- keeps its graphs.
     """
+    tail = (
+        "vLLM gives such a block no eager break inside breakable CUDA graphs (static runs graphs with "
+        "torch.compile off), and a recurrent op captured whole replays its capture-time state; its "
+        f"static prefill is unmeasured, so graphs are captured for decode only ({DECODE_ONLY_GRAPHS})."
+    )
+    if architecture in MAMBA_V1_ARCHITECTURES:
+        return f"{architecture} runs vLLM's Mamba v1 mixer (mamba_mixer), and {tail}"
     kinds = tuple(layer_types or ())
     if not kinds:
         return None
-    linear = [layer for layer in range(min(n_layers, len(kinds))) if is_linear_attention_layer(kinds, layer)]
-    unknown = unclassified_layer_kinds(kinds)
+    exempt = BROKEN_RECURRENT_LAYER_KINDS | NO_MIXER_LAYER_KINDS
+    linear = [
+        layer
+        for layer in range(min(n_layers, len(kinds)))
+        if is_linear_attention_layer(kinds, layer) and str(kinds[layer]).lower() not in exempt
+    ]
+    unknown = tuple(kind for kind in unclassified_layer_kinds(kinds) if kind not in MODEL_BREAKS_LAYER_KINDS)
     if not linear and not unknown:
         return None
-    tail = (
-        "vLLM miscomputes prefill on such a trunk when CUDA graphs run with torch.compile off, which "
-        f"is what a static set requires. Capturing graphs for decode only ({DECODE_ONLY_GRAPHS}) is "
-        "correct there."
-    )
     if linear:
-        return f"{len(linear)} of {n_layers} layers are linear attention ({kinds[linear[0]]}), and {tail}"
+        return f"{len(linear)} of {n_layers} layers are recurrent ({kinds[linear[0]]}), and {tail}"
     return (
         f"layer_types names {len(unknown)} block kind(s) this engine cannot classify "
         f"({', '.join(unknown)}), so whether they are recurrent is unknown here, and {tail}"
@@ -214,8 +294,14 @@ def multi_stream_refusal_reason(name: str, n_streams: int) -> str | None:
     )
 
 
-def static_unsupported_reason(name: str) -> str | None:
-    """Why ``name`` cannot be declared as a static tap, or None when a wrap can serve it."""
+def static_unsupported_reason(name: str, *, looped: bool = False) -> str | None:
+    """Why ``name`` cannot be declared as a static tap, or None when a wrap can serve it.
+
+    ``final_norm`` can be read on a looped trunk, where it is the visit loop's final tap rather than
+    a module hanging off the trunk (:func:`~interp_engine.vllm_capture.loop.loop_final_tap`).
+    """
+    if looped and name == "final_norm":
+        return None
     if name in {"attn_scores", "attn_probs"}:
         return (
             f"{name} is rebuilt off-kernel from post-RoPE q/k. Declare "
@@ -224,6 +310,22 @@ def static_unsupported_reason(name: str) -> str | None:
         )
     if name in {"embeddings", "final_norm"}:
         return f"{name} hangs off the trunk rather than a decoder layer; a static tap wraps a layer module."
+    return None
+
+
+#: The MoE expert points. A static read of one is an eager break at the MoE block that rebuilds it from
+#: the block's input into a ``[max_n, top_k(, d_expert)]`` buffer (:func:`_install_expert_static`).
+EXPERT_STATIC_POINTS = frozenset({"expert_act", "expert_indices", "expert_weights", "expert_gate", "expert_up"})
+
+
+def static_write_refusal_reason(name: str) -> str | None:
+    """Why ``name`` cannot be declared as a static write, beyond :func:`static_unsupported_reason`."""
+    if name in EXPERT_STATIC_POINTS and name != "expert_act":
+        return (
+            f"{name} is rebuilt from the MoE block's input rather than read off a tensor the model goes on "
+            "to use, so there is nothing to write. Steer one expert's neurons at 'expert_act', which static "
+            "writes as a correction to the MoE block's output (see _install_expert_static)."
+        )
     return None
 
 
@@ -308,6 +410,7 @@ def resolve_static_points(
     n_streams: int,
     static_writes: Sequence[Address | str | tuple[str, int]] | None = None,
     enforce_eager: bool | None = None,
+    looped: bool = False,
 ) -> tuple[list[Address], list[Address], bool]:
     """Resolve caller static kwargs into ``(reads, writes, graph_replay)``.
 
@@ -348,36 +451,45 @@ def resolve_static_points(
         # Writes without a read list stay writes-only: naming a write site is already explicit
         # about what this engine is for, and auto-reading every layer beside it is not implied.
         auto = not writes
-        reads: list[Address] = _auto_reads(n_layers, n_streams) if auto else []
+        reads: list[Address] = _auto_reads(n_layers, n_streams, looped=looped) if auto else []
     elif isinstance(static_points, str):
         if static_points != "auto":
             raise ValueError(f"static_points must be 'auto', a list of addresses, or []; got {static_points!r}")
-        reads = _auto_reads(n_layers, n_streams)
+        reads = _auto_reads(n_layers, n_streams, looped=looped)
         auto = True
     else:
         reads = [to_address(a) for a in static_points]
     if auto and not writes_declared:
-        writes = list(reads)
+        writes = [a for a in reads if a.layer is not None]
 
     for address in (*reads, *writes):
-        reason = static_unsupported_reason(address.name) or multi_stream_refusal_reason(address.name, n_streams)
+        reason = static_unsupported_reason(address.name, looped=looped) or multi_stream_refusal_reason(
+            address.name, n_streams
+        )
         if reason is not None:
             raise ValueError(f"cannot static {address}: {reason}")
+        if looped and address.name == "final_norm":
+            if address in writes:
+                raise ValueError(f"cannot static-write {address}: it is what the model decodes, read-only")
+            continue
         if address.layer is None:
             raise ValueError(f"static sites need a layer index; got {address}")
         if not 0 <= int(address.layer) < n_layers:
             raise ValueError(f"static site {address} is out of range for n_layers={n_layers}")
     for address in writes:
-        reason = steer_refusal_reason(address.name)
+        reason = static_write_refusal_reason(address.name) or steer_refusal_reason(address.name)
         if reason is not None:
             raise ValueError(f"cannot static-write {address}: {reason}")
     return reads, writes, True
 
 
-def _auto_reads(n_layers: int, n_streams: int) -> list[Address]:
+def _auto_reads(n_layers: int, n_streams: int, *, looped: bool = False) -> list[Address]:
     if n_streams > 1:
         return [Address("resid_streams", i) for i in range(n_layers)]
-    return [Address("resid_post", i) for i in range(n_layers)]
+    reads = [Address("resid_post", i) for i in range(n_layers)]
+    # A looped trunk decodes a mix of every block, not its last visit's partial: the lens's last
+    # layer reads this instead (`lens_reads_final_output`).
+    return [*reads, Address("final_norm")] if looped else reads
 
 
 def _dtype_bytes_from_name(name: Any) -> float | None:
@@ -723,6 +835,10 @@ class _Site:
     delta_set: bool = False
     #: On a looped trunk, the visit this site belongs to (its module runs on every pass); else None.
     visit: int | None = None
+    #: The forward (:data:`_FORWARD`) whose MoE block last filled this expert site's buffer, or -1.
+    #: A FULL decode graph replays the block without running Python, so the buffer still holds the
+    #: prefill's rows: the harvest compares this to the current forward and refuses stale rows.
+    written: int = -1
 
     def __post_init__(self) -> None:
         if not self.shape:
@@ -738,10 +854,50 @@ class _Site:
         return int(self.shape[0]) if self.shape else 0
 
 
+#: One steer at ``expert_act`` on a static engine: the write and its position scope
+#: (``steer_generated``, ``skip_positions``, ``prompt_len``; None for no scope).
+_ExpertEntry = tuple[ExpertWrite, "dict[str, Any] | None"]
+
+
+@dataclass(eq=False)
+class _ExpertWriteSite:
+    """A static write at ``expert_act.L``: what an eager break at the MoE block adds to its output.
+
+    The fused kernel never exposes the activation, so there is no tensor to ``add_`` into. The write is
+    the hooked engine's (:class:`~interp_engine.vllm_capture.moe_experts.ExpertWrite`): the down
+    projection is linear, so a change ``delta`` to slot ``(t, e)`` moves the block's output by exactly
+    ``scale * w[t, e] * W2[e] @ delta``. One eager break before the block works that out from its input
+    (before, because some fused kernels write their output over their input); one after adds it to what
+    the kernel returned. Both are ordinary PyTorch outside the recorded graph, so the routing-dependent
+    shapes are fine, and every other op of the step stays in graphs.
+    """
+
+    address: Address
+    block: Any
+    kind: str
+    n_experts: int
+    d_expert: int
+    device: torch.device
+    visit: int | None = None
+    #: ``set_static_delta``'s write, applied to every row until cleared.
+    global_entry: _ExpertEntry | None = None
+    #: Per request id: that request's write, applied to its rows only.
+    reqs: dict[str, _ExpertEntry] = field(default_factory=dict)
+    #: The correction the break before the block computed, for the break after it to add.
+    pending: torch.Tensor | None = None
+
+    @property
+    def active(self) -> bool:
+        return self.global_entry is not None or bool(self.reqs)
+
+
 @dataclass
 class StaticState:
     reads: dict[str, _Site] = field(default_factory=dict)
     writes: dict[str, _Site] = field(default_factory=dict)
+    #: ``expert_act`` write sites by address, kept apart from :attr:`writes`: they have no delta buffer
+    #: and no row in the write program, which serves only sites a static ``add_`` can land in.
+    expert_writes: dict[str, _ExpertWriteSite] = field(default_factory=dict)
     harvest: dict[str, dict[str, list[torch.Tensor]]] = field(default_factory=dict)
     cap_points: dict[str, set[str]] = field(default_factory=dict)
     # Per request: the rows to send back, and the prompt length the harvest must have first.
@@ -993,13 +1149,15 @@ def _absent_site_reason(model: torch.nn.Module, layer: torch.nn.Module, address:
     try:
         if name == ATTN_STATIC_POINT:
             _resolve_attn_op(model, layer, _layer_index(address))
+        elif name in EXPERT_STATIC_POINTS:
+            require(*find_moe_block(layer), name)
         elif name in MHC_KERNEL_POINTS or name in LAYER_RETURN_INDEX:
             return _absent_mhc_reason(layer, name)
         else:
             resolve_capture_module(model, layer, name)
             if name in QK_NORM_POINTS:
                 _qk_norm_buffer_shape(name, layer, 1)
-    except (ValueError, RuntimeError, AttributeError, KeyError, IndexError) as exc:
+    except (ValueError, RuntimeError, AttributeError, KeyError, IndexError, NotImplementedError) as exc:
         return f"{type(exc).__name__}: {exc}"
     return None
 
@@ -1065,7 +1223,31 @@ def worker_install_static(worker: object) -> None:
     attn_ops: dict[int, tuple[torch.nn.Module, _Site, _Site, _Site]] = {}
     mhc_sites: list[_Site] = []
 
+    expert_reads = [a for a in reads if a.name in EXPERT_STATIC_POINTS]
+    expert_writes = [a for a in writes if a.name in EXPERT_STATIC_POINTS]
+    for address in expert_writes:
+        if (why := static_write_refusal_reason(address.name)) is not None:
+            raise ValueError(f"cannot static-write {format_address(address)}: {why}")
+    reads = [a for a in reads if a.name not in EXPERT_STATIC_POINTS]
+    writes = [a for a in writes if a.name not in EXPERT_STATIC_POINTS]
+    if expert_reads or expert_writes:
+        _install_expert_static(
+            model, layers, expert_reads, state, max_n, dtype, device, writes=expert_writes, worker=worker
+        )
+
     for address, kind in (*((a, "read") for a in reads), *((a, "write") for a in writes)):
+        if address.layer is None and address.name == "final_norm" and kind == "read":
+            tap = loop_final_tap(model)
+            if tap is None:
+                raise ValueError("static final_norm is served on a looped trunk only")
+            key = format_address(address)
+            site = _alloc_site(
+                address, module=tap, shape=(max_n, d_model), device=device, dtype=dtype, need_buf=True, need_delta=False
+            )
+            sites[key] = site
+            state.reads[key] = site
+            by_module.setdefault(id(tap), []).append((address, kind))
+            continue
         index = _layer_index(address)
         layer = layer_at(model, index, layers)
         if kind == "write" and (why := looped_resid_write_reason(layer, address.name)) is not None:
@@ -1183,6 +1365,349 @@ def worker_install_static(worker: object) -> None:
         len(state.writes),
         max_n,
     )
+
+
+def _install_expert_static(
+    model: torch.nn.Module,
+    layers: torch.nn.ModuleList,
+    addresses: Sequence[Address],
+    state: StaticState,
+    max_n: int,
+    dtype: torch.dtype,
+    device: torch.device,
+    *,
+    writes: Sequence[Address] = (),
+    worker: object | None = None,
+) -> None:
+    """Static reads of the MoE expert points: an eager break at each MoE block that rebuilds them.
+
+    ``writes`` are ``expert_act`` write sites (:class:`_ExpertWriteSite`), served by the same wrap: a
+    break before the block that works out each steering request's correction, and one after it that
+    adds the correction to the block's output.
+
+    The fused kernel never materializes a routed expert's activation, so there is no tensor to
+    ``copy_``. The break runs the same decomposition the hooked path runs
+    (:meth:`~interp_engine.vllm_capture.moe_experts.ExpertAdapter.decompose`) on the block's live input
+    and writes it into ``[max_n, top_k(, d_expert)]`` buffers the harvest reads like any other site's.
+    It is ordinary PyTorch outside the recorded graph (``add_eager``), so routing-dependent shapes inside
+    it are fine, and decode steps keep their graphs everywhere else.
+
+    Refused at install, in the worker that would have to serve it, when the block cannot: no MoE block
+    at the layer, or ``expert_act`` / ``expert_gate`` / ``expert_up`` on weights the rebuild cannot read.
+    """
+    blocks: dict[int, tuple[Any, str, list[tuple[int | None, dict[str, _Site]]], list[_ExpertWriteSite]]] = {}
+    for address in writes:
+        index = _layer_index(address)
+        layer = layer_at(model, index, layers)
+        block, kind = find_moe_block(layer)
+        try:
+            adapter = require(block, kind, "expert_act")
+        except NotImplementedError as exc:
+            raise ValueError(f"cannot static-write {format_address(address)}: {exc}") from exc
+        assert adapter.weights is not None  # read the checkpoint now, as for a read
+        wsite = _ExpertWriteSite(
+            address=address,
+            block=block,
+            kind=kind,
+            n_experts=int(adapter.n_experts),
+            d_expert=int(adapter.d_expert),
+            device=device,
+            visit=visit_of(layer),
+        )
+        state.expert_writes[format_address(address)] = wsite
+        blocks.setdefault(id(block), (block, kind, [], []))[3].append(wsite)
+    for address in addresses:
+        index = _layer_index(address)
+        layer = layer_at(model, index, layers)
+        block, kind = find_moe_block(layer)
+        try:
+            adapter = require(block, kind, address.name)
+        except NotImplementedError as exc:
+            raise ValueError(f"cannot static {format_address(address)}: {exc}") from exc
+        k = int(adapter.top_k)
+        if address.name in ("expert_act", "expert_gate", "expert_up"):
+            # Read the checkpoint now, not inside the first forward (vLLM's profiling run, where the
+            # decoded-weight cache also waits until the KV cache exists: `ExpertWeights._cached`).
+            assert adapter.weights is not None
+            shape: tuple[int, ...] = (max_n, k, adapter.d_expert)
+            buf_dtype = dtype
+        else:
+            shape = (max_n, k)
+            buf_dtype = torch.int64 if address.name == "expert_indices" else torch.float32
+        site = _Site(address=address, module=block, shape=shape)
+        site.buf = torch.zeros(*shape, device=device, dtype=buf_dtype)
+        site.visit = visit_of(layer)
+        state.reads[format_address(address)] = site
+        _, _, per_visit, _ = blocks.setdefault(id(block), (block, kind, [], []))
+        for visit, named in per_visit:
+            if visit == site.visit:
+                named[address.name] = site
+                break
+        else:
+            per_visit.append((site.visit, {address.name: site}))
+    for block, kind, per_visit, wsites in blocks.values():
+        _wrap_expert_block(block, kind, per_visit, wsites, worker)
+
+
+#: Forwards this worker process has run, counted in the patched ``execute_model`` before each runs.
+_FORWARD = [0]
+
+#: What a step that read an expert point without running its rebuild is refused with.
+EXPERT_PREFILL_ONLY = (
+    "static expert reads are prefill-only on this engine: its trunk is pinned to decode-only CUDA graphs "
+    "(cudagraph_mode=FULL_DECODE_ONLY), and a FULL decode graph replays the MoE block without the "
+    "rebuild. Read the prompt with capture(), or capture generated tokens on backend='vllm'"
+)
+
+
+def _in_full_graph_capture() -> bool:
+    """Whether a FULL CUDA graph is being recorded, which no eager break can step out of."""
+    if not (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()):
+        return False
+    cap = _breakable_capture()
+    if cap is None or not cap._capturing:
+        return True
+    try:
+        from vllm.config import CUDAGraphMode  # pyright: ignore[reportMissingImports]
+        from vllm.forward_context import (  # pyright: ignore[reportMissingImports]
+            get_forward_context,
+            is_forward_context_available,
+        )
+    except Exception:  # noqa: BLE001
+        return False
+    return bool(is_forward_context_available() and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL)
+
+
+def stale_expert_site(site: _Site) -> bool:
+    """Whether ``site`` is an expert read this forward did not fill (a replayed FULL decode graph)."""
+    return site.address.name in EXPERT_STATIC_POINTS and site.written != _FORWARD[0]
+
+
+#: ``INTERP_ENGINE_EXPERT_READ_GATE=0`` rebuilds every declared expert read on every step, as before
+#: the gate (:func:`_gated_reads`). For a parity check of the gate itself; nothing else needs it.
+EXPERT_READ_GATE_ENV = "INTERP_ENGINE_EXPERT_READ_GATE"
+
+
+def _gated_reads(named: dict[str, _Site] | None, worker: object | None) -> dict[str, _Site] | None:
+    """The expert reads in ``named`` that some registered capture asks for; the rest skip the rebuild.
+
+    A declared expert read is an eager rebuild of the routed experts at its block on every step,
+    whether or not anything reads it: on Inkling-2-Mini with ``expert_act`` and ``expert_indices``
+    declared at all 48 visits that took decode from 14.7 to 72.6 ms/token with no capture running
+    (RTX PRO 6000). The harvest copies a read only for the requests whose ``cap_points`` name it
+    (:func:`_harvest`), so a read nobody names is never looked at. Gating on every registered
+    capture rather than this step's batch keeps it simple and errs toward rebuilding: a capture is
+    registered before its prompt is scheduled and stays until it is collected.
+
+    A skipped site keeps last step's rows and its old ``written`` stamp, which the harvest would
+    refuse as stale (:func:`stale_expert_site`) -- but only for a request that wanted it, and such a
+    request turns the rebuild on. Without a worker (a hand-built wrap) there is nothing to ask, so
+    every read is rebuilt.
+    """
+    if not named or worker is None or os.environ.get(EXPERT_READ_GATE_ENV) == "0":
+        return named
+    static = _state(worker)
+    if static is None:
+        return named
+    if not static.cap_points:
+        return None
+    wanted: set[str] = set()
+    for keys in static.cap_points.values():
+        wanted.update(keys)
+    live = {name: site for name, site in named.items() if format_address(site.address) in wanted}
+    return live or None
+
+
+def _wrap_expert_block(
+    block: Any,
+    kind: str,
+    per_visit: list[tuple[int | None, dict[str, _Site]]],
+    wsites: Sequence[_ExpertWriteSite] = (),
+    worker: object | None = None,
+) -> None:
+    adapter = adapter_for(block, kind)
+    orig = block.forward
+    looped = any(v is not None for v, _ in per_visit) or any(w.visit is not None for w in wsites)
+
+    def _record(named: dict[str, _Site], args: tuple, kwargs: dict) -> ExpertDecomposition | None:
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "static expert reads need cudagraph_mode=PIECEWISE: this graph records the MoE block "
+                "with no eager break, and the rebuild cannot be recorded"
+            )
+        x, logits = block_inputs(block, kind, args, kwargs)
+        if not isinstance(x, torch.Tensor):
+            return None
+        with torch.no_grad():
+            decomp = adapter.decompose(
+                x, logits, acts="expert_act" in named, pre=bool({"expert_gate", "expert_up"} & named.keys())
+            )
+        for name, site in named.items():
+            assert site.buf is not None
+            value = decomp.point(name)
+            n = _rows(value, site)
+            if n:
+                site.buf[:n].copy_(value[:n])
+            site.written = _FORWARD[0]
+        return decomp
+
+    def _before(named: dict[str, _Site] | None, wsite: _ExpertWriteSite | None, args: tuple, kwargs: dict) -> None:
+        # Decided here, when the break runs (at replay, for a captured graph), not when it is recorded.
+        named = _gated_reads(named, worker)
+        if not named and (wsite is None or not wsite.active):
+            if wsite is not None:
+                wsite.pending = None  # the break after the block adds nothing this step
+            return
+        decomp = _record(named, args, kwargs) if named else None
+        if wsite is not None:
+            _expert_write_before(wsite, adapter, block, kind, args, kwargs, decomp, named, worker)
+
+    def wrapped(*args, **kwargs):  # noqa: ANN001
+        visit = current_visit() if looped else None
+        named = next((sites for v, sites in per_visit if v is None or v == visit), None)
+        wsite = next((w for w in wsites if w.visit is None or w.visit == visit), None)
+        if not named and wsite is None:
+            return orig(*args, **kwargs)
+        cap = _breakable_capture()
+        if _in_full_graph_capture():
+            # A decode-only trunk's FULL decode graph: neither the rebuild nor a write can be recorded.
+            # Reads leave the buffers stale, which the harvest refuses (`stale_expert_site`); the client
+            # refuses expert writes on such an engine before it starts (`_pin_piecewise_graphs_for_expert_points`).
+            return orig(*args, **kwargs)
+        if cap is not None and not cap._capturing:
+            cap = None
+        if cap is not None:
+            weak_args, weak_kwargs = _weak_call(args, kwargs)
+            cap.add_eager(lambda a=weak_args, kw=weak_kwargs, s=named, w=wsite: _before(s, w, a, kw))
+        else:
+            _before(named, wsite, args, kwargs)
+        output = orig(*args, **kwargs)
+        if wsite is not None:
+            if cap is not None:
+                weak_out = _weak_structure(output)
+                cap.add_eager(lambda o=weak_out, w=wsite: _expert_write_after(w, o))
+            else:
+                _expert_write_after(wsite, output)
+        return output
+
+    block.forward = wrapped  # type: ignore[method-assign]
+
+
+def _expert_segments(
+    wsite: _ExpertWriteSite, worker: object | None, n_rows: int
+) -> list[tuple[int, int, _ExpertEntry]]:
+    """``(start, end, entry)`` for every write this step serves at ``wsite``: the global one over every
+    row, then each registered request's over its own rows (``demux.current_meta`` order)."""
+    out: list[tuple[int, int, _ExpertEntry]] = []
+    if wsite.global_entry is not None:
+        out.append((0, n_rows, wsite.global_entry))
+    if not wsite.reqs:
+        return out
+    demux = _get_demux(worker) if worker is not None else None
+    meta = demux.current_meta if demux is not None else None
+    if meta is None or demux is None:
+        if len(wsite.reqs) == 1:
+            out.append((0, n_rows, next(iter(wsite.reqs.values()))))
+        return out
+    start = 0
+    for full_id, length in zip(meta[0], meta[1], strict=False):
+        end = start + int(length)
+        if end > n_rows:
+            break
+        entry = wsite.reqs.get(_resolve_rid(demux, str(full_id)))
+        if entry is not None:
+            out.append((start, end, entry))
+        start = end
+    return out
+
+
+def _scoped_expert_delta(entry: _ExpertEntry, slots: torch.Tensor, sub: torch.Tensor) -> torch.Tensor | None:
+    """One write's change to its routed support activations, under its position scope: the hooked
+    engine's rules (``requests._expert_delta``) -- a prompt-only write skips decode steps, and masked
+    prompt positions are left alone on the prefill."""
+    write, scope = entry
+    n = slots.shape[0]
+    scope = scope or {}
+    if not bool(scope.get("steer_generated", True)) and n == 1:
+        return None
+    delta = write.delta(sub, slots)
+    skip = scope.get("skip_positions") or ()
+    if skip and n == int(scope.get("prompt_len") or 0):
+        rows = torch.tensor(sorted(i for i in skip if 0 <= int(i) < n), dtype=torch.long, device=delta.device)
+        delta[rows] = 0
+    return delta
+
+
+def _expert_write_before(
+    wsite: _ExpertWriteSite,
+    adapter: Any,
+    block: Any,
+    kind: str,
+    args: tuple,
+    kwargs: dict,
+    decomp: ExpertDecomposition | None,
+    named: dict[str, _Site] | None,
+    worker: object | None,
+) -> None:
+    """Work out this step's correction at ``wsite`` from the block's input, into ``wsite.pending``.
+
+    The routing and, where a static read already rebuilt them, the activations come from that read's
+    decomposition; otherwise only the experts a write touches are rebuilt, on the rows routed to them.
+    A static read of ``expert_act`` at the same visit is updated to the steered activation, as the
+    hooked engine reports it. Several writes on one row (a global one and a request's) are each worked
+    out on the unsteered activation and summed.
+    """
+    wsite.pending = None
+    if not wsite.active:
+        return
+    x, logits = block_inputs(block, kind, args, kwargs)
+    if not isinstance(x, torch.Tensor) or x.numel() == 0:
+        return
+    x = x.reshape(-1, x.shape[-1])
+    with torch.no_grad():
+        if decomp is not None:
+            weights, ids = decomp.weights, decomp.indices
+        else:
+            weights, ids = adapter.route(x, logits)
+        n_rows = int(ids.shape[0])
+        segments = _expert_segments(wsite, worker, n_rows)
+        if not segments:
+            return
+        read = named.get("expert_act") if named else None
+        correction: torch.Tensor | None = None
+        for start, end, entry in segments:
+            write = entry[0]
+            part_ids = ids[start:end]
+            slots = write.slots(part_ids)
+            if decomp is not None and decomp.has_acts:
+                part = ExpertDecomposition(part_ids, weights[start:end], decomp.acts[start:end])
+                sub = write.acts_from_decomposition(part, slots)
+            else:
+                sub = write.support_acts(adapter, x[start:end], slots)
+            delta = _scoped_expert_delta(entry, slots, sub)
+            if delta is None:
+                continue
+            if read is not None and read.buf is not None and end <= read.buf.shape[0]:
+                write.add_to(read.buf[start:end], slots, delta)
+            if not adapter.adds_correction():
+                continue
+            if correction is None:
+                correction = torch.zeros(n_rows, adapter.d_model, dtype=torch.float32, device=x.device)
+            correction[start:end] += write.correction(adapter, delta, slots, weights[start:end])
+    wsite.pending = correction
+
+
+def _expert_write_after(wsite: _ExpertWriteSite, output: object) -> None:
+    """Add ``wsite.pending`` into the MoE block's output, in place, so the rest of the graph reads it."""
+    correction, wsite.pending = wsite.pending, None
+    if correction is None:
+        return
+    out = output[0] if isinstance(output, tuple) else output
+    if not isinstance(out, torch.Tensor):
+        return
+    flat = out.view(-1, out.shape[-1])
+    n = min(int(flat.shape[0]), int(correction.shape[0]))
+    flat[:n].add_(correction[:n].to(dtype=flat.dtype))
 
 
 def _fill_program_rows(worker: object) -> None:
@@ -1822,6 +2347,7 @@ def _patch_execute_model(worker: object) -> None:
         return
 
     def execute_model(self, scheduler_output, *args, **kwargs):  # noqa: ANN001
+        _FORWARD[0] += 1
         out = orig(self, scheduler_output, *args, **kwargs)
         static = _state(self)
         if static is not None and static.registered:
@@ -1869,6 +2395,10 @@ def _harvest(worker: object, static: StaticState, n: int) -> None:
         for rids, start, end in spans:
             takers = [rid for rid in rids if key in static.cap_points.get(rid, ())]
             if not takers or end <= start:
+                continue
+            if stale_expert_site(site):
+                for rid in takers:
+                    _fail_capture(static, rid, f"{key}: {EXPERT_PREFILL_ONLY}")
                 continue
             try:
                 rows = site.buf[start:end].detach().clone()
@@ -1949,6 +2479,12 @@ def worker_set_static_delta(
     worker_clear_static_delta(worker)
     from interp_engine.vllm_capture.steering import _make_steer_modifiers
 
+    specs, expert = _split_expert_specs(static, specs)
+    for wsite, group in expert.items():
+        wsite.global_entry = (
+            ExpertWrite(group, wsite.n_experts, wsite.d_expert, wsite.device),
+            dict(lens_scope) if lens_scope else None,
+        )
     groups = _group_by_site(static, specs)
     if static.program is not None:
         static.program.set_global(groups, lens_scope)
@@ -1961,6 +2497,33 @@ def worker_set_static_delta(
             continue
         site.modify = _make_steer_modifiers(group, site.delta.device, site.delta.dtype)
         site.lens_scope = dict(lens_scope) if lens_scope else None
+
+
+def _split_expert_specs(
+    static: StaticState, specs: list[dict]
+) -> tuple[list[dict], dict[_ExpertWriteSite, list[dict]]]:
+    """``specs`` split into the ones the write program serves and the ``expert_act`` ones, by site."""
+    rest: list[dict] = []
+    expert: dict[_ExpertWriteSite, list[dict]] = {}
+    for spec in specs:
+        point = str(spec.get("point") or "resid_post")
+        if point not in EXPERT_STATIC_POINTS:
+            rest.append(spec)
+            continue
+        if (why := static_write_refusal_reason(point)) is not None:
+            raise ValueError(f"cannot static-write {point}.{spec.get('layer')}: {why}")
+        op = str(spec.get("op", SteerMethod.ADDITIVE))
+        if op not in STATIC_WRITE_OPS:
+            raise ValueError(f"static taps cannot serve op={op!r}; supported ops are {sorted(STATIC_WRITE_OPS)}")
+        key = format_address(Address(point, int(spec["layer"])))
+        wsite = static.expert_writes.get(key)
+        if wsite is None:
+            raise ValueError(
+                f"static taps has no write site {key}; declare it in static_writes "
+                f"(declared expert writes: {sorted(static.expert_writes)})"
+            )
+        expert.setdefault(wsite, []).append(spec)
+    return rest, expert
 
 
 def _group_by_site(static: StaticState, specs: list[dict]) -> dict[_Site, list[dict]]:
@@ -2036,6 +2599,10 @@ def worker_register_static_write(
         skip = tuple(int(i) for i in (lens_scope.get("skip_positions") or skip))
         length = int(lens_scope.get("prompt_len") or length)
         generated = bool(lens_scope.get("steer_generated", False))
+    specs, expert = _split_expert_specs(static, specs)
+    for wsite, group in expert.items():
+        scope = {"steer_generated": generated, "skip_positions": list(skip), "prompt_len": length}
+        wsite.reqs[req_id] = (ExpertWrite(group, wsite.n_experts, wsite.d_expert, wsite.device), scope)
     groups = _group_by_site(static, specs)
     if static.program is not None:
         static.program.register(req_id, groups, skip=skip, prompt_len=length, generated=generated)
@@ -2054,6 +2621,8 @@ def worker_unregister_static_write(worker: object, req_id: str) -> None:
     if static is None:
         return
     static.write_reqs.pop(req_id, None)
+    for wsite in static.expert_writes.values():
+        wsite.reqs.pop(req_id, None)
     if static.program is not None:
         static.program.unregister(req_id)
     if req_id not in static.cap_points:
@@ -2066,6 +2635,8 @@ def worker_clear_static_delta(worker: object) -> None:
         return
     if static.program is not None:
         static.program.clear_global()
+    for wsite in static.expert_writes.values():
+        wsite.global_entry = None
     for site in static.writes.values():
         site.modify = None
         site.lens_scope = None
@@ -2164,7 +2735,7 @@ def drain_static_rows(worker: object, req_id: str) -> dict[str, torch.Tensor]:
 def _encode_harvest(rows: dict[str, list[torch.Tensor]], picked: _Picked, worker: object) -> dict[str, tuple]:
     """Encode harvested rows, which the caller has already taken out of the worker state."""
     gathered, attn_layers = _harvest_rows(rows, picked, worker)
-    out = {key: encode_tensor_payload(t) for key, t in gathered.items()}
+    tensors = dict(gathered)
     if attn_layers:
         from interp_engine.vllm_capture.attn import _attn_sinks
 
@@ -2172,8 +2743,8 @@ def _encode_harvest(rows: dict[str, list[torch.Tensor]], picked: _Picked, worker
         for layer in sorted(attn_layers):  # one order on every rank: the sinks gather is a collective
             sinks = _attn_sinks(layer_list[layer])
             if sinks is not None:
-                out[attn_payload_key("sinks", layer)] = encode_tensor_payload(sinks)
-    return out
+                tensors[attn_payload_key("sinks", layer)] = sinks
+    return encode_payload_dict(tensors)
 
 
 def _harvest_rows(
@@ -2232,6 +2803,11 @@ def patch_worker_for_static() -> None:
 
     def load_model(self, *args, **kwargs):  # noqa: ANN001
         orig(self, *args, **kwargs)
+        from interp_engine.vllm_capture.expert_weights import remember_checkpoint
+
+        # Only the MoE expert points need it, and they say so when it is missing.
+        with contextlib.suppress(Exception):
+            remember_checkpoint(self)
         worker_install_static(self)
 
     load_model._ie_static_load = True  # type: ignore[attr-defined]

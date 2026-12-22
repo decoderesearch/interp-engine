@@ -25,7 +25,9 @@ from typing import TYPE_CHECKING, Any
 import torch
 import torch.nn as nn
 import transformers
-from transformers import MODEL_FOR_CAUSAL_LM_MAPPING, AutoConfig, AutoModelForCausalLM, AutoTokenizer
+from transformers import MODEL_FOR_CAUSAL_LM_MAPPING, AutoModelForCausalLM, AutoTokenizer
+
+from interp_engine.hf_config import AutoConfig
 
 if TYPE_CHECKING:
     # transformers 5 renamed the config base class ``PretrainedConfig`` -> ``PreTrainedConfig``.
@@ -49,6 +51,7 @@ from interp_engine.api import (
     LensStep,
     ProjectedGeneration,
     ProjectionStep,
+    TopProjection,
 )
 from interp_engine.arch import ArchSpec, resolve_arch
 from interp_engine.autograd_support import GradSupport, eager_grad_support
@@ -60,6 +63,7 @@ from interp_engine.directions import (
     check_directions,
     project_by_capture,
     project_generation_by_capture,
+    project_top_by_capture,
 )
 from interp_engine.facts import factored_projection, text_config
 from interp_engine.loop import visit_index
@@ -1213,6 +1217,10 @@ class EagerModel:
             )
         if self.derived_routing(address.name, address.layer) is not None:
             return None
+        if address.name in ("expert_act", "expert_gate", "expert_up") and address.layer is not None:
+            from interp_engine.expert_neurons import eager_expert_act_refusal
+
+            return eager_expert_act_refusal(self, address.layer)
         try:
             self.resolve_point(address.name, address.layer, stream=address.stream)
         except REFUSAL_ERRORS as exc:
@@ -1571,6 +1579,17 @@ class EagerModel:
     ) -> list[torch.Tensor]:
         """Per set, ``[n_prompt, k]`` float32: one capture of every set's point, then the projection."""
         return await project_by_capture(self, prompt_token_ids, directions, steering_spec)
+
+    async def project_top(
+        self,
+        prompt_token_ids: Sequence[int],
+        directions: Sequence[DirectionSet],
+        *,
+        top_n: int = 32,
+        steering_spec: Any = None,
+    ) -> list[TopProjection]:
+        """:meth:`project`, keeping each row's ``top_n`` largest values and their ids."""
+        return await project_top_by_capture(self, prompt_token_ids, directions, top_n, steering_spec)
 
     async def capture_generation(
         self,

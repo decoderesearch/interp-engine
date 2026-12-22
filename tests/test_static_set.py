@@ -368,8 +368,8 @@ def test_on_load_fp8_narrows_the_static_budget_by_the_sizers_rule():
     fp8 = quantized_on_load_bytes(stored, cfg, "fp8")
     assert fp8 == narrow_linear_weights(stored, narrow=1.0, stored=2.0, embedding_params=2 * 128256 * 8192)
     assert 67 * 1024**3 < fp8 < 68 * 1024**3
-    # vLLM's own spelling of NF4, and the block scales that come with it.
-    assert stored / 4 < quantized_on_load_bytes(stored, cfg, "bitsandbytes") < fp8
+    # vLLM 0.35 has no bitsandbytes method, so its name narrows nothing.
+    assert quantized_on_load_bytes(stored, cfg, "bitsandbytes") == stored
     # Unknown scheme, no scheme and no config: the stored total, which is the direction that OOMs.
     assert quantized_on_load_bytes(stored, cfg, "awq") == stored
     assert quantized_on_load_bytes(stored, cfg, None) == stored
@@ -654,13 +654,17 @@ def test_already_on_breakable_is_left_on(monkeypatch):
 _QWEN35_LAYER_TYPES = ["linear_attention", "linear_attention", "linear_attention", "full_attention"] * 6
 
 
-def test_linear_attention_trunk_needs_decode_only_graphs():
-    """Qwen3.5/3.8: vLLM miscomputes prefill when graphs run with torch.compile off, which is what a
-    static set forces. Reproduced in plain `vllm.LLM` with no static set, so the wrap is not at
-    fault; `FULL_DECODE_ONLY` runs prefill eagerly and is correct."""
-    reason = decode_only_graphs_reason(_QWEN35_LAYER_TYPES, 24)
+def test_a_gated_delta_net_trunk_keeps_vllms_graphs():
+    """Qwen3.5/3.6/3.8 and Qwen3-Next: vLLM 0.35 runs every Qwen GDN op as an eager break inside
+    breakable graphs, and static prefill on Qwen3.5-0.8B matches the hooked one at 1-300 tokens
+    (tests/test_linear_attention_static_gpu.py), so the trunk is not pinned."""
+    assert decode_only_graphs_reason(_QWEN35_LAYER_TYPES, 24) is None
+
+
+def test_a_gated_delta_net_trunk_with_an_unmeasured_recurrent_kind_is_still_pinned():
+    reason = decode_only_graphs_reason(["linear_attention", "mamba", "full_attention"] * 4, 12)
     assert reason is not None
-    assert "18 of 24" in reason and "linear attention" in reason
+    assert "4 of 12" in reason and "mamba" in reason
 
 
 def test_conventional_trunks_keep_their_graphs():
@@ -708,13 +712,44 @@ def test_the_sm100_refusal_does_not_reach_hardware_or_checkpoints_it_was_not_mea
     assert sm100_cudagraph_refusal_reason(None, (10, 0)) is None
 
 
-def test_every_recurrent_kind_upstream_leaves_unbroken_is_pinned():
-    """The shared recurrent layers carry no `eager_break_during_capture`, so each of these families is
-    exposed the same way Qwen3.5 was: mamba_mixer (Jamba), mamba_mixer2 (Nemotron-H, Bamba,
-    Falcon-H1), short_conv (LFM2), linear_attention, qwen_gdn / olmo_hybrid_gdn."""
-    for kind in ("mamba", "mamba2", "recurrent", "conv", "short_conv", "linear_attention"):
+def test_every_unmeasured_recurrent_kind_is_pinned():
+    """Recurrent kinds whose static prefill nobody has measured stay pinned: `mamba` (Mamba v1's
+    mamba_mixer has no eager break in vLLM) and `recurrent` (RecurrentGemma)."""
+    for kind in ("mamba", "recurrent"):
         types = [kind, kind, kind, "full_attention"] * 2
         assert decode_only_graphs_reason(types, len(types)) is not None, kind
+
+
+def test_measured_mamba2_and_short_conv_trunks_keep_vllms_graphs():
+    """vLLM 0.35 breaks mamba_mixer2 and short_conv, and unpinned static prefill is the padded hooked
+    prefill bit for bit at 1-300 tokens on LFM2, Falcon-H1, Granite-4.0-H, Nemotron-H and OLMo-hybrid
+    (tests/test_hybrid_static_gpu.py). Their `layer_types` as transformers 5 writes them:"""
+    lfm2 = ["conv", "conv", "full_attention"] * 5 + ["conv"]
+    falcon_h1 = ["hybrid"] * 36
+    granite_h = ["linear_attention"] * 10 + ["full_attention"] + ["linear_attention"] * 21
+    nemotron_h = ["linear_attention", "mlp", "linear_attention", "mlp", "full_attention", "mlp"] * 7
+    for types in (lfm2, falcon_h1, granite_h, nemotron_h):
+        assert decode_only_graphs_reason(types, len(types)) is None, types
+    for kind in ("mamba2", "short_conv"):
+        assert decode_only_graphs_reason([kind, "full_attention"] * 4, 8) is None, kind
+
+
+def test_mlp_only_blocks_are_not_a_recurrent_claim():
+    """Nemotron-H's `mlp` / `moe` blocks have no sequence mixer; they used to pin the trunk on their own."""
+    assert decode_only_graphs_reason(["mlp", "moe", "full_attention"] * 4, 12) is None
+    reason = decode_only_graphs_reason(["mlp", "mamba", "full_attention"] * 4, 12)
+    assert reason is not None and "4 of 12" in reason and "mamba" in reason
+
+
+def test_mamba_v1_is_pinned_by_architecture():
+    """transformers 5 writes Jamba's, Mamba's and FalconMamba's blocks as `linear_attention`, the
+    measured GatedDeltaNet/Mamba2 kind, so only the architecture can keep mamba_mixer pinned."""
+    jamba = ["linear_attention"] * 3 + ["full_attention"] + ["linear_attention"] * 4
+    for architecture in ("JambaForCausalLM", "MambaForCausalLM", "FalconMambaForCausalLM"):
+        reason = decode_only_graphs_reason(jamba, len(jamba), architecture)
+        assert reason is not None and "mamba_mixer" in reason, architecture
+    assert decode_only_graphs_reason(["linear_attention"] * 24, 24, "MambaForCausalLM") is not None
+    assert decode_only_graphs_reason(jamba, len(jamba), "Qwen3_5ForConditionalGeneration") is None
 
 
 def test_an_unclassifiable_block_kind_is_pinned_rather_than_assumed_dense():
@@ -1617,3 +1652,68 @@ def test_every_other_point_passes_through_the_value_narrowing_untouched():
     site = _cpu_site((8, 4), need_buf=True, need_delta=False)
     hidden = torch.arange(12, dtype=torch.float32).reshape(3, 4)
     assert _value_view(hidden, site) is hidden
+
+
+def test_inklings_layer_kinds_keep_vllms_graphs():
+    """Inkling 2's `layer_types` are `hybrid_sliding` and `hybrid`. `hybrid_sliding` is outside the
+    canonical vocabulary but breaks inside its own vLLM model file, and PIECEWISE static on
+    Inkling-2-Mini matched plain vLLM's default graphs digit for digit at every prompt length 1-64,
+    so it is not pinned. What it does not match at about half those lengths is single-request eager:
+    Inkling's prefill is not batch-invariant (vllm-project/vllm#75497), as with any vLLM batch."""
+    inkling = tuple("hybrid" if (i + 1) % 6 == 0 else "hybrid_sliding" for i in range(24))
+    assert decode_only_graphs_reason(inkling, 48) is None
+    # The exemption is for that kind only: an unknown kind beside it still pins.
+    assert decode_only_graphs_reason(inkling + ("gated_delta_net",), 50) is not None
+
+
+def test_an_expert_site_this_forward_did_not_fill_is_stale():
+    """A FULL decode graph replays the MoE block without the rebuild, so the buffer keeps the prefill's
+    rows; the harvest refuses them (`EXPERT_PREFILL_ONLY`) instead of returning them as the decode's."""
+    from interp_engine.vllm_capture import static
+
+    expert = static._Site(address=Address("expert_act", 3), buf=torch.zeros(4, 8))
+    resid = static._Site(address=Address("resid_post", 3), buf=torch.zeros(4, 8))
+    assert static.stale_expert_site(expert)
+    expert.written = static._FORWARD[0]
+    assert not static.stale_expert_site(expert)
+    static._FORWARD[0] += 1
+    assert static.stale_expert_site(expert)
+    assert not static.stale_expert_site(resid)
+
+
+def test_expert_reads_are_served_at_prefill_on_a_decode_only_trunk():
+    """Decode-only graphs run prefill eagerly, so static expert reads stay (prefill-only); any other
+    full-graph mode still refuses them at load."""
+    import types
+
+    from interp_engine.vllm_backend import VLLMModel
+
+    reads = [Address("expert_act", 6)]
+    fake = types.SimpleNamespace(_engine_kwargs={"compilation_config": {"cudagraph_mode": "FULL_DECODE_ONLY"}})
+    VLLMModel._pin_piecewise_graphs_for_expert_reads(fake, reads)  # pyright: ignore[reportArgumentType]
+    assert fake._engine_kwargs["compilation_config"]["cudagraph_mode"] == "FULL_DECODE_ONLY"
+    fake = types.SimpleNamespace(_engine_kwargs={"compilation_config": {"cudagraph_mode": "FULL"}})
+    with pytest.raises(ValueError, match="PIECEWISE"):
+        VLLMModel._pin_piecewise_graphs_for_expert_reads(fake, reads)  # pyright: ignore[reportArgumentType]
+    fake = types.SimpleNamespace(_engine_kwargs={})
+    VLLMModel._pin_piecewise_graphs_for_expert_reads(fake, reads)  # pyright: ignore[reportArgumentType]
+    assert fake._engine_kwargs["compilation_config"]["cudagraph_mode"] == "PIECEWISE"
+
+
+def test_a_generation_on_a_decode_only_static_engine_refuses_expert_points_up_front():
+    """The worker refuses a replayed decode step's expert rows; the client asks first, so the refusal
+    is a ValueError before anything runs rather than an RPC failure after the prompt."""
+    import types
+
+    from interp_engine.vllm_backend import VLLMModel
+
+    def fake(mode: str) -> types.SimpleNamespace:
+        ns = types.SimpleNamespace(_engine_kwargs={"compilation_config": {"cudagraph_mode": mode}})
+        ns._use_static_capture = lambda: True
+        return ns
+
+    refuse = VLLMModel._refuse_expert_reads_past_the_prompt
+    with pytest.raises(ValueError, match="prefill-only"):
+        refuse(fake("FULL_DECODE_ONLY"), ["expert_act.6"], "Capture during generation")  # pyright: ignore[reportArgumentType]
+    refuse(fake("FULL_DECODE_ONLY"), ["resid_post.6"], "Capture during generation")  # pyright: ignore[reportArgumentType]
+    refuse(fake("PIECEWISE"), ["expert_act.6"], "Capture during generation")  # pyright: ignore[reportArgumentType]

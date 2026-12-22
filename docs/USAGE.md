@@ -11,6 +11,7 @@ it says otherwise.
 - [Capture while generating](#capture-while-generating)
 - [Probes and SAE encoders](#probes-and-sae-encoders)
 - [Steer](#steer)
+- [MoE expert neurons](#moe-expert-neurons)
 - [Read the residual out through the unembed](#read-the-residual-out-through-the-unembed)
 - [Lifecycle](#lifecycle)
 - [Without an event loop](#without-an-event-loop)
@@ -104,8 +105,8 @@ served = load_model("meta-llama/Llama-3.1-8B", backend="vllm", gpu_memory_utiliz
 ```
 
 Two knobs narrow a bf16 checkpoint on load, with no calibration and no other repo:
-`quantization=` applies `"fp8"` (vLLM backends), `"bnb-4bit"` (either backend) or `"bnb-8bit"`
-(eager) to every linear layer, and `kv_cache_dtype="fp8"` halves vLLM's paged cache. Both take the
+`quantization=` applies `"fp8"` (vLLM backends), `"bnb-4bit"` or `"bnb-8bit"` (eager; vLLM 0.35
+has no bitsandbytes) to every linear layer, and `kv_cache_dtype="fp8"` halves vLLM's paged cache. Both take the
 same name on both backends and are refused, naming the alternative, where a backend cannot apply
 them. The [GPU sizer](../gpu-sizer/INPUTS.md) prices both and prints the argument it priced.
 
@@ -169,9 +170,15 @@ Points every backend serves: `resid_pre`, `resid_mid`, `resid_post`, `mlp_in`, `
 full list, with the width and the per-backend verdict for each.
 
 Eager-only, because they are formed inside a fused kernel vLLM never unfolds: the MLP input branches
-(`mlp_pre`, `mlp_pre_linear`, which vLLM fuses into one `gate_up_proj`) and the MoE *selection*
-(`expert_weights`, `expert_indices`). The neuron basis `mlp_act` is the down projection's input, and
-`router_logits` comes from the gate before any kernel takes over, so both are served on both.
+(`mlp_pre`, `mlp_pre_linear`, which vLLM fuses into one `gate_up_proj`). The neuron basis `mlp_act` is
+the down projection's input, and `router_logits` comes from the gate before any kernel takes over, so
+both are served on both. The MoE *selection* (`expert_weights`, `expert_indices`) and each picked
+expert's neurons (`expert_act`, `[tokens, top_k, d_expert]`) are served on both too: vLLM's fused
+kernel never returns them, so the worker rebuilds them at the MoE block from the block's own input and
+weights, and so are the two halves its activation is computed from (`expert_gate`, `expert_up`).
+`expert_act` is also steerable on vLLM, one expert neuron at a time
+(`interp_engine.expert_neurons.expert_neuron_steering`); see
+[MoE expert neurons](#moe-expert-neurons).
 
 The attention matrix (`attn_scores`, `attn_probs`) is served on both, but not as a point on vLLM:
 no module boundary holds a score matrix the paged kernel never forms, so both backends reconstruct
@@ -324,8 +331,8 @@ async for new_rows, token_ids in model.capture_generation_stream(token_ids, ["re
 A probe or an SAE encoder is a set of directions read at one point: `nonlinearity(rows @ vectors.T +
 bias)`. `DirectionSet` holds exactly that, and `project` reads any number of them in one forward, on
 either backend. On vLLM the worker projects its own rows, so what crosses the process boundary is
-`[n, k]` values rather than `[n, d_model]` activations — a 16k-feature SAE over a long prompt costs
-the values only.
+`[n, k]` values rather than `[n, d_model]` activations. For a wide SAE, `project_top` (below) sends
+only each token's strongest features.
 
 ```python
 from interp_engine import linear_probe, load_model, load_sae, sae_encoder
@@ -370,6 +377,26 @@ Or say where it reads yourself with `point=`.
 Several sets at one point share one capture, and the values come back in the order the sets were
 given. Steering applies as it does to `capture`: pass `steering_spec=`, or call inside a `steer()`
 block, and every set reads the steered forward.
+
+### Only the strongest features
+
+An SAE's `[n, d_sae]` float32 values can outweigh the activations they came from: 16k features
+are 64 KB a token, against 4.6 KB for a 2304-wide bf16 row. A feature dashboard needs only the few
+features that fire on each token, so `project_top` returns those: per set, a `TopProjection` of
+`ids` (int64, which directions) and `values` (float32), each `[n_prompt_tokens, min(top_n, k)]`,
+largest first. On vLLM the worker projects and selects, so only `top_n` values and ids per token
+cross the process boundary.
+
+```python
+async def top_features(model, sae, token_ids):
+    (top,) = await model.project_top(token_ids, [sae], top_n=32)
+    for position, (ids, values) in enumerate(zip(top.ids, top.values)):
+        print(position, [(int(i), round(float(v), 2)) for i, v in zip(ids, values) if v > 0])
+```
+
+Rows with fewer than `top_n` nonzero values come back with zeros at the end; ties are ordered as
+`torch.topk` orders them. It covers one prompt's forward; over a generation, use
+`project_generation` and select on your side.
 
 ### Over a generation
 
@@ -542,6 +569,143 @@ model = load_model("google/gemma-2-2b-it", backend="eager")
 with steer(model, [SteerSpec(vector=torch.zeros(model.d_model), layer=10, coeff=1.0)]):
     pass  # any forward inside here is steered
 ```
+
+## MoE expert neurons
+
+Five points describe what a mixture-of-experts block did with each token: `expert_indices` and
+`expert_weights` (the router's top-k), `expert_act` (each picked expert's hidden neurons, one row
+per routing slot, `[tokens, top_k, d_expert]`), and the two projections that activation is computed
+from, `expert_gate` and `expert_up` (same shape). vLLM's fused kernel never returns any of them, so the
+worker rebuilds them at the MoE block from the block's own input and weights.
+
+| | eager | vLLM (`enforce_eager`) | `vllm-static` (graphs) |
+|---|---|---|---|
+| `expert_indices`, `expert_weights` | read off the router | rebuilt at the block | rebuilt in an eager break |
+| `expert_act` capture | rebuilt at the experts module | rebuilt at the block | rebuilt in an eager break |
+| `expert_gate`, `expert_up` capture | rebuilt at the experts module | from `expert_act`'s rebuild | from `expert_act`'s rebuild |
+| `expert_act` steering | correction at the experts' output | correction at the block's output, per request or global (`set_steering`) | refused (steer on `vllm`) |
+| `expert_gate`, `expert_up` steering | refused (capture-only) | refused | refused |
+| looped trunks (Inkling 2) | per visit | per visit | per visit |
+
+```python
+from interp_engine import load_model
+from interp_engine.expert_neurons import (
+    capture_expert_neurons, capture_experts, expert_neuron_steering, expert_shape, flat_neuron_ids, neuron,
+)
+
+model = load_model("thinkingmachines/Inkling-2-Mini", backend="vllm", enforce_eager=True)
+layers = capture_experts(model, token_ids, [6, 18, 30])   # visits: layer 6 on passes 0, 1, 2
+d = layers[30]
+d.indices.shape, d.acts.shape    # [T, 8], [T, 8, 1152]
+neuron(d, expert=17, unit=301)   # [T], 0 where the token did not route to expert 17
+flat_neuron_ids(d.indices, 1152) # [T, 8, 1152] flat ids (expert * d_expert + unit) aligned with d.acts
+
+# Only the neurons a dashboard shows: selected on the worker, [T, 2] per layer.
+picked = capture_expert_neurons(model, token_ids, {30: [(17, 301), (90, 5)]})
+
+# Ablate one neuron and read what it changes downstream.
+spec = expert_neuron_steering(30, expert=17, unit=301, shape=expert_shape(model, 30), scale=0.0)
+cache = model.capture(token_ids, ["resid_post.31"], steering_spec=spec)
+```
+
+The points are ordinary addresses too: `capture(model, tokens, ["expert_act.12"])` returns
+`[batch, pos, top_k, d_expert]` on either backend. On a looped trunk the layer is the *visit*. On
+vLLM, use `enforce_eager=True` for `backend="vllm"` (as for every hooked capture), or declare the
+points in `static_points` on `backend="vllm-static"`.
+
+**The dense layout.** A neuron dashboard that numbers one layer's neurons flat reads `expert_act` as
+`[T, n_experts * d_expert]`: neuron `expert * d_expert + unit`, zero for every expert the token was not
+routed to (`to_dense(d, n_experts)` builds it; 147,456 columns per layer on Inkling-2-Mini, 128 × 1152).
+The value is the expert's activation *before* the routing weight: the block's output is
+`Σ_s w[t,s] · W2[e_s] @ act[t,s]`, so `expert_weights` is applied after, not folded in. On a looped
+trunk the layer index is the visit (Inkling-2-Mini: 0-47), the same numbering every other point uses.
+
+**Gate and up.** `expert_gate` and `expert_up` are the two halves of the experts' first GEMM, split by
+the family's own layout (gate rows then up rows, or interleaved on gpt-oss and Inkling 2), before any
+clamp or softcap: `expert_act = act(expert_gate, expert_up)` with the family's activation, `act(g) * u`
+for SiLU / GELU, gpt-oss's clamped SwiGLU, Inkling's `softcap(g, 4) * sigmoid(g) * softcap(u, 25)`. In
+each of those the activation is positive exactly where the gate is, so a dashboard that counts a neuron
+only "where its gate is open" filters on `expert_gate > 0`:
+
+```python
+cache = model.capture(token_ids, ["expert_indices.24", "expert_act.24", "expert_gate.24"])
+open_acts = cache["expert_act", 24] * (cache["expert_gate", 24] > 0)
+```
+
+They come from the same rebuild as `expert_act` (one GEMM per routed expert, whichever of the three are
+asked for) and cost its memory again each. They are the unsteered pre-activations: a steer of
+`expert_act` acts after them, and they cannot be steered themselves.
+
+**Steering.** `expert_act` is written through the down projection rather than in place. The block's
+output is linear in each slot's activation, so an edit `act → act + δ` adds exactly
+`scale · Σ_s w[t,s] · W2[e_s] @ δ[t,s]`, which a hook adds to the block's output. The edit is any steer
+method on the flat `n_experts × d_expert` basis: `scale=c` (0 ablates), `add=v`, `clamp=(lo, hi)`.
+Only tokens routed to that expert change. The routing points cannot be steered, because the kernel
+reads the routing after any hook could edit it. Steering a neuron matches editing its column of the
+down projection in the checkpoint, to 1e-2 on vLLM (TF32) and 1e-4 on eager.
+
+On vLLM the same spec also installs globally, for every request until `clear_steering`:
+
+```python
+from interp_engine import steering_spec_to_worker_specs
+
+
+async def ablated_everywhere(model, spec, token_ids):  # the async VLLMModel
+    await model.set_steering(steering_spec_to_worker_specs(spec))
+    try:
+        return await model.generate_text(token_ids, max_tokens=32, temperature=0.0)
+    finally:
+        await model.clear_steering()
+```
+
+It is the per-request write applied to every row: the same ops, limits and refusals. A capture of
+`expert_act` there reads the steered activation, and a per-request steer at the same layer reads that
+and adds its own change on top.
+
+**Which checkpoints.** The rebuild reads the experts' weights from the block when they are
+unquantized, and from the checkpoint's safetensors otherwise. Each format has its own decoder
+(`vllm_capture/expert_weights.py`):
+
+* ModelOpt NVFP4 and MXFP8 (Inkling 2)
+* MXFP4 (gpt-oss)
+* block FP8 (`weight_scale_inv`)
+* GPTQ v1 / v2, with act-order, at the width each layer's shapes say (mixed-precision exports)
+* AWQ
+* AutoRound (`quant_method: auto-round`): its `auto_gptq` and `auto_awq` packings through the GPTQ and
+  AWQ decoders, its MX exports through the compressed-tensors ones
+* compressed-tensors: int4 / int8 packed, FP8 / INT8 with any scale shape, NVFP4, MXFP4 and MXFP8
+* per-expert ModelOpt NVFP4
+* bitsandbytes NF4 / FP4 (with or without double quantization) and LLM.int8, and HQQ (1-8 bit, either
+  axis), as transformers saves them
+* bf16
+
+The quantization method vLLM picked, its kernel and the GPU do not matter. vLLM 0.35 itself loads
+none of bitsandbytes, HQQ or GGUF, so those decoders matter only to a build that does; they are
+tested against the libraries' own dequantizers on CPU. GGUF is refused by name, and any other format
+before a request is sent, with the tensors found. `model.points()` lists a point only where the loaded
+checkpoint serves it.
+
+**Limits.**
+
+* **Parallelism.** Tensor and expert parallel are served: each rank reads every expert. Data, context
+  and sequence parallel MoE are refused, because a rank sees only some tokens. Inkling 2 is served on
+  one GPU.
+* **Precision.** The activation is the bf16 activation of the deployed weights. Kernels that also
+  quantize activations (FP8, NVFP4, Inkling 2 on Blackwell) are not matched bit for bit. On Ada and
+  Hopper, Inkling 2's kernels keep activations in bf16 and the rebuild matches to bf16 rounding:
+  [PERFORMANCE.md](PERFORMANCE.md#moe-expert-neurons) has the numbers.
+* **`vllm-static` steering** of `expert_act` is refused; steer on `backend="vllm"`. Static reads use
+  `cudagraph_mode=PIECEWISE`, which the engine sets. On a trunk the engine pins to decode-only graphs
+  (an unmeasured recurrent mixer -- Mamba v1, RecurrentGemma -- or an unclassified block kind;
+  GatedDeltaNet, Mamba2 and LFM2's short-conv trunks are measured and keep their graphs) they are **prompt only**: prefill runs eagerly there, so
+  `capture()` reads the expert points as the hooked engine does, but a decode step replays a full
+  graph without the rebuild and its expert rows are refused. Capture generated tokens' expert points
+  on `backend="vllm"`.
+* **Activations** outside SiLU, GELU, GELU-tanh, gpt-oss's SwiGLU and Inkling's SiTU are refused.
+* **Shared experts** (Qwen2-MoE, DeepSeek) are not in the decomposition. They are an ordinary dense
+  MLP.
+* **Prefix caching** must be off for the request (the client does this), or cached prompt tokens never
+  reach the block.
 
 ## Read the residual out through the unembed
 

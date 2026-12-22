@@ -47,6 +47,7 @@ const WIDTH_LABEL: Record<Width, string> = {
   kv_heads: "one per key/value head",
   neurons: "one per MLP neuron",
   routing: "one per expert",
+  expert_neurons: "one neuron stack per routed expert",
   scores: "one pattern per head",
   vocab: "vocabulary wide",
   streams: "one per residual stream",

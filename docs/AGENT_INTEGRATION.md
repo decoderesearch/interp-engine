@@ -134,7 +134,7 @@ engine_kwargs = {"worker_extension_cls": WORKER_EXTENSION_CLS, **capture_engine_
 
 The decision rule, in order:
 
-1. Do you need eager-only points (MLP input branches, MoE selection), gradients, or module/weight access?
+1. Do you need eager-only points (the MLP input branches), gradients, or module/weight access?
    → **eager**, `load_model(..., backend="eager")`. Neither tier of vLLM serves these; see [the
    vocabulary table](#the-point-vocabulary). Attention is *not* on that list any more —
    `capture_attention` serves it on both.
@@ -161,6 +161,7 @@ Keyed on the pattern you find in the source you are porting.
 | `model.run_with_cache(...)["blocks.7.attn.hook_z"]` | `capture(model, tokens, [tlens_hook_to_point("blocks.7.attn.hook_z", model)])` | **Pass the model.** See the warning below. |
 | nnsight `with model.trace(...)` / `mlps_output[7]` | `nnsight_accessor_to_point("mlps_output[7]")` | Then `capture(model, ...)` or `await model.capture(...)`. |
 | `sae.encode(cache[sae.cfg.metadata.hook_name])` after a capture | `await model.project(ids, [from_saelens(sae, model=model)])` | One forward, and on vLLM the worker encodes, so `[n, d_sae]` crosses instead of `[n, d_model]`. A SAELens-format file loads without SAELens: `load_sae(repo, folder, model=model)`. Pass the model, as for hook names. |
+| `sae.encode(acts).topk(k)` for a feature dashboard | `await model.project_top(ids, [sae], top_n=k)` | Per set, `ids` and `values` of `[n, top_n]`. On vLLM the worker encodes and selects, so only `top_n` values and ids per token cross, not `d_sae`. |
 | `clf.decision_function(acts)` over captured rows (a scikit-learn probe) | `await model.project(ids, [linear_probe(point, clf.coef_, clf.intercept_, mean=scaler.mean_, scale=scaler.scale_)])` | The standardization is folded into the set exactly. Over a generation: `project_generation`, or `project_generation_stream` for one step per token. |
 | `model.unembed(model.ln_final(x))` | `await model.decode_residuals(x)` | The method normalizes softcapping across backends; the sync free function does not. |
 | `sae.W_dec @ model.W_U` (an SAE feature's or a probe's top logits) | `await model.direction_logits_topk(sae.W_dec, 10)` | The final norm's gain is folded in, as TransformerLens' processed `W_U` has it; the raw `lm_head` weight does not. |
@@ -197,7 +198,9 @@ Canonical names, with the layer after a dot: `resid_post.10`. Extra coordinates 
 | `mlp_act` | post-activation neurons, the down projection's input, `d_mlp` wide | both (neuron-sharded; gathered across TP ranks) |
 | `mlp_pre`, `mlp_pre_linear` | the MLP's input branches, `d_mlp` wide | **eager only** |
 | `router_logits` | MoE routing scores, every expert | both |
-| `expert_weights`, `expert_indices` | the top-k the router selected, and its weights | **eager only** |
+| `expert_weights`, `expert_indices` | the top-k the router selected, and its weights | both |
+| `expert_act` | each picked expert's neurons, `[.., top_k, d_expert]` | both (steerable on vLLM) |
+| `expert_gate`, `expert_up` | the two projections `expert_act` is computed from, before the activation | both (capture-only) |
 | the QK-norm points | inside the attention module | both (head-sharded; gathered across TP ranks) |
 
 Eager-only is not an omission: vLLM fuses `gate_proj` and `up_proj` into one `gate_up_proj`, and its

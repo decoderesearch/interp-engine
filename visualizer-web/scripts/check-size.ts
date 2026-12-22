@@ -91,7 +91,7 @@ interface Precision {
 /**
  * Load-time precision pairs to hold the two sides against, on every unquantized model above.
  *
- * `fp8` is refused on eager and priced on vLLM; `bnb-4bit` is priced on both and is the one width
+ * `fp8` is refused on eager and priced on vLLM; `bnb-4bit` is the reverse and is the one width
  * that carries its block scales (0.5625 bytes a weight, not 0.5). The KV width rides along on the
  * first, where it changes the vLLM rows and has to change nothing on the eager one.
  */

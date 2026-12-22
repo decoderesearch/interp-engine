@@ -186,6 +186,11 @@ def _install(looped: torch.nn.Module, layers: torch.nn.ModuleList) -> list[LoopV
         visit.restarts = visit.visit_index == 0 or (visit.layer_index == plan.core_start and visit.pass_index > 0)
     original: Any = looped._run_layer  # pyright: ignore[reportAttributeAccessIssue]
     module = sys.modules.get(type(looped).__module__)
+    # What the model decodes. The last visit hands `forward` the blocks mixed with the output query
+    # through the final norm, and `forward` returns that for lm_head: the final norm never runs as a
+    # module (the fused mix reads only its weight), so this tap is where `final_norm` is.
+    final_tap = _ResidualTap()
+    last_visit = plan.n_visits - 1
 
     def _run_layer(i: int, pass_idx: int, stack: torch.Tensor, num_blocks: int, *rest: Any, **kwargs: Any) -> Any:
         visit = visits[plan.visit(i, pass_idx)]
@@ -214,6 +219,8 @@ def _install(looped: torch.nn.Module, layers: torch.nn.ModuleList) -> list[LoopV
             done, outputs = original(i, pass_idx, stack, num_blocks, *rest, **kwargs)
             if not visit.__dict__["_ie_resid_out_done"]:
                 visit.resid_out(stack[done])
+            if visit.visit_index == last_visit:
+                final_tap(outputs[0])
         finally:
             _CURRENT[0] = None
             _CURRENT_VISIT[0] = None
@@ -251,7 +258,18 @@ def _install(looped: torch.nn.Module, layers: torch.nn.ModuleList) -> list[LoopV
     looped.__dict__["_run_layer"] = _run_layer
     looped.__dict__["_ie_visits"] = visits
     looped.__dict__["_ie_plan"] = plan
+    looped.__dict__["_ie_final_tap"] = final_tap
     return visits
+
+
+def loop_final_tap(model: torch.nn.Module) -> torch.nn.Module | None:
+    """The tap called with what a looped trunk decodes (the final norm's output), or None on an ordinary trunk."""
+    looped = loop_model(model)
+    if looped is None:
+        return None
+    if "_ie_final_tap" not in looped.__dict__:
+        layer_at(model, 0)  # installs the visit loop
+    return looped.__dict__["_ie_final_tap"]
 
 
 def _size_inner_taps(visit: LoopVisit) -> None:

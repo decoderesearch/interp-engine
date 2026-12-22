@@ -206,6 +206,16 @@ records:
         type: "list[tensor]"
         doc: Per DirectionSet, in order, [k] float32.
 
+  TopProjection:
+    doc: One DirectionSet's largest values per row, as project_top returns them.
+    fields:
+      ids:
+        type: tensor
+        doc: "[n_prompt_tokens, min(top_n, k)] int64: which of the set's directions, largest value first."
+      values:
+        type: tensor
+        doc: "[n_prompt_tokens, min(top_n, k)] float32: their values, as project gives them."
+
 operations:
   # --- identity and shape --------------------------------------------------------------------
   hf_model_id:
@@ -451,6 +461,35 @@ operations:
               vectors: {randn: {shape: [2, "{d_model}"], seed: 23}}
           max_tokens: 3
         compare: capture
+
+  project_top:
+    kind: async
+    params:
+      prompt_token_ids: {type: token_ids, positional: true}
+      directions: {type: "list[DirectionSet]", positional: true}
+      top_n: {type: int, default: 32}
+      steering: {type: "steering?", default: null, python_name: steering_spec}
+    returns: "list[TopProjection]"
+    doc: >-
+      project, keeping each row's top_n largest values and which directions they belong to: per
+      set, ids and values of [n_prompt_tokens, min(top_n, k)], largest first. What a feature
+      dashboard reads from an SAE encoder. Where a worker runs the forward, it projects and
+      selects, so only the top_n values and ids cross, not k values per row. Ties, and rows with
+      fewer than top_n nonzero values, are ordered as torch.topk orders them.
+    cases:
+      - name: encoder_top
+        inputs:
+          prompt_token_ids: {prompt: "The capital of France is"}
+          directions:
+            - point: "resid_post.{mid}"
+              vectors: {randn: {shape: [64, "{d_model}"], seed: 30}}
+              bias: {randn: {shape: [64], seed: 31}}
+              nonlinearity: relu
+            - point: "resid_post.{last}"
+              vectors: {randn: {shape: [2, "{d_model}"], seed: 32}}
+          top_n: 5
+        compare: capture
+        fields: [values]
 
   # --- lens ----------------------------------------------------------------------------------
   unembed_rows:

@@ -93,8 +93,11 @@ cache.get("resid_post", 10)  # [2, pos, d_model]
 
 ## MoE routing
 
-`router_logits` is served on both backends. The *selection* is eager-only, because it is formed
-inside a fused kernel vLLM never unfolds.
+All six MoE points are served on both backends. On vLLM the fused kernel never returns the
+selection or the experts' neurons, so the worker rebuilds `expert_weights`, `expert_indices` and
+`expert_act` (`[batch, pos, top_k, d_expert]`, each picked expert's neurons) at the MoE block from
+its input, along with `expert_gate` and `expert_up`, the two projections `expert_act` is computed from
+(the gate is open where `expert_gate > 0`); see [MoE expert neurons](https://github.com/decoderesearch/interp-engine/blob/main/docs/USAGE.md#moe-expert-neurons).
 
 ```python
 from interp_engine import capture, expert_assignment, load_model
@@ -103,7 +106,7 @@ model = load_model("Qwen/Qwen3-30B-A3B", backend="eager")
 cache = capture(
     model,
     model.to_tokens("Hello"),
-    ["router_logits.10", "expert_weights.10", "expert_indices.10"],
+    ["router_logits.10", "expert_weights.10", "expert_indices.10", "expert_act.10"],
 )
 dense = expert_assignment(cache, 10, n_experts=128)  # [batch, pos, n_experts]
 ```

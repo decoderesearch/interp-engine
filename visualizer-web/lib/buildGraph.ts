@@ -167,13 +167,16 @@ function successorsFor(parallel: boolean): Record<PointName, PointName[]> {
     mlp_stream_mix: ["mlp_stream_collapse"],
     mlp_stream_collapse: ["mlp_in"],
     mlp_message: ["mlp_in"],
-    mlp_in: ["mlp_pre", "mlp_pre_linear", "router_logits"],
+    mlp_in: ["mlp_pre", "mlp_pre_linear", "router_logits", "expert_gate", "expert_up"],
     mlp_pre: ["mlp_act"],
     mlp_pre_linear: ["mlp_act"],
     mlp_act: ["mlp_out"],
     router_logits: ["expert_weights", "expert_indices"],
     expert_weights: ["mlp_out"],
     expert_indices: ["mlp_out"],
+    expert_gate: ["expert_act"],
+    expert_up: ["expert_act"],
+    expert_act: ["mlp_out"],
     mlp_out: ["mlp_out_post"],
     mlp_out_post: ["mlp_stream_write"],
   };
@@ -414,10 +417,15 @@ function routingRows(union: Set<TraitId>): {
   logits: number;
   weights: number;
   indices: number;
+  /** `expert_act`: where `mlp_act` would be, unless a dense MLP beside the experts has it. */
+  acts: number;
+  /** `expert_gate` / `expert_up`: where `mlp_pre` / `mlp_pre_linear` would be, beside the router. */
+  gate: number;
+  up: number;
 } {
   return union.has("dense_mlp_beside_experts")
-    ? { logits: 4, weights: 4, indices: 5 }
-    : { logits: 2, weights: 2, indices: 3 };
+    ? { logits: 4, weights: 4, indices: 5, acts: 6, gate: 6, up: 7 }
+    : { logits: 2, weights: 2, indices: 3, acts: 1, gate: 1, up: 3 };
 }
 
 interface LayerPlan {
@@ -485,12 +493,15 @@ function buildLayer(ctx: Ctx, plan: LayerPlan): BuiltLayer {
     [{ point: "mlp_in", row: 1 }],
     [
       { point: "router_logits", row: routing.logits },
+      { point: "expert_gate", row: routing.gate },
+      { point: "expert_up", row: routing.up },
       { point: "mlp_pre", row: 2 },
       { point: "mlp_pre_linear", row: 3 },
     ],
     [
       { point: "expert_weights", row: routing.weights },
       { point: "expert_indices", row: routing.indices },
+      { point: "expert_act", row: routing.acts },
       { point: "mlp_act", row: 1 },
     ],
     [{ point: "mlp_out", row: 1 }],
@@ -790,6 +801,10 @@ function fanoutFor(spec: PointSpec, ctx: Ctx): number {
       return dims.neurons;
     case "routing":
       return spec.name === "router_logits" ? dims.experts : dims.activeExperts;
+    case "expert_neurons":
+      // One mark per routing slot: the slot's d_expert neurons are a stack the
+      // diagram has no room to draw k times over.
+      return dims.activeExperts;
     case "streams":
       return traits.has("multi_residual_streams") ? dims.streams : 1;
     default:

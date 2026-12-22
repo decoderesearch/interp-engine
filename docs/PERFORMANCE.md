@@ -201,13 +201,33 @@ What the static backend does not do, which is why `backend="vllm"` is still the 
 - **Four times the buffer on a hyper-connection trunk.** `deepseek-v4-flash-0731`'s block carries
   four parallel residual streams, so `"auto"` declares `resid_streams` — the whole stack per layer,
   four times the width and so four times the buffer. That is what its static row in the sweep prices.
-- **Graphs for decode only on a hybrid trunk.** `qwen3.8-27b`, and any other linear-attention or
-  unclassified trunk, runs prefill eagerly and keeps the decode graphs
-  (`static.decode_only_graphs_reason`). Static pins that mode rather than offering it: breakable
-  graphs turn `torch.compile` off, and vLLM's mixed prefill-decode graph capture then miscomputes
-  prefill on a gated-delta trunk — a whole wrong forward, not a bad tap, and reproducible on plain
-  `vllm.LLM`. Eager prefill costs little here, since the wraps are ordinary PyTorch and replay's win
-  is in decode.
+- **Graphs for decode only on an unmeasured recurrent trunk.** A trunk with a recurrent mixer whose
+  static prefill nobody has measured (Mamba v1, RecurrentGemma's `recurrent`), or a block kind the
+  engine cannot classify, runs prefill eagerly and keeps the decode graphs
+  (`static.decode_only_graphs_reason`). Breakable graphs turn `torch.compile` off, and a recurrent op
+  that vLLM does not run as an eager break replays its capture-time state: before vLLM 0.35 that made
+  a gated-delta prefill (`qwen3.8-27b`, Qwen3.5) a whole wrong forward, reproducible on plain
+  `vllm.LLM`. vLLM 0.35 breaks around every Qwen GDN op, and static prefill on Qwen3.5-0.8B matches
+  the hooked one at 1-300 tokens, so gated-delta trunks (Qwen3-Next, Qwen3.5/3.6/3.8) keep vLLM's
+  graphs; `tests/test_linear_attention_static_gpu.py` fails if that regresses. vLLM 0.35 also breaks
+  `mamba_mixer2` and `short_conv`, and with the pin forced off, static `resid_post` on recurrent and
+  softmax layers is the hooked step padded to the same rows **bit for bit at every prompt length
+  1-300** on all five hybrids measured (RTX 5090, `tests/test_hybrid_static_gpu.py`), so they keep
+  vLLM's graphs too:
+
+  | Family | Checkpoint | Recurrent blocks (`layer_types`) | Static prefill, unpinned |
+  |---|---|---|---|
+  | LFM2 | `LiquidAI/LFM2-350M` | short conv (`conv`) | bit for bit, 1-300 |
+  | Falcon-H1 | `tiiuae/Falcon-H1-0.5B-Base` | Mamba2 beside attention in every layer (`hybrid`) | bit for bit, 1-300 |
+  | Granite-4.0-H | `ibm-granite/granite-4.0-h-350m` | Mamba2 (`linear_attention`) | bit for bit, 1-300 |
+  | Nemotron-H | `nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16` | Mamba2 (`linear_attention`), MLP-only (`mlp`) | bit for bit, 1-300 |
+  | OLMo-hybrid | `allenai/Olmo-Hybrid-7B` | OLMo GatedDeltaNet (`linear_attention`) | bit for bit, 1-300 |
+
+  Decode agrees to bf16 noise (≤1.1e-2 relative at the last layer, against a hooked reference whose
+  prompt step ran unpadded). Mamba v1 stays pinned by architecture (Jamba, Mamba, FalconMamba), because
+  transformers 5 names its blocks `linear_attention` like the measured mixers; vLLM 0.35 does not serve
+  it at all, nor Bamba (`BambaForCausalLM`, removed in vLLM 0.23). Eager prefill on the trunks still
+  pinned costs little, since the wraps are ordinary PyTorch and replay's win is in decode.
 - **One engine per process.** `VLLM_USE_BREAKABLE_CUDAGRAPH` is process-global, so a static engine
   and a compiled engine cannot share a process.
 - **Measured for throughput, not yet for capture latency.** The sweep runs `generate` and
@@ -262,6 +282,23 @@ or if the pod resolved to the eager backend (where the flag would cost the endpo
 reports `hooks_available: false` plus an empty `capture_points` from `/capabilities`, and returns a
 400 naming the flag for the steered completion types.
 
+### Moving captures out of the worker
+
+A capture is copied off the GPU in the vLLM worker, crosses the process boundary as bytes, and is
+rebuilt on your side. For 8 prompts × 512 tokens × 4 points of a 2304-wide model (75 MB of bf16) on an
+RTX 5090, the worker's copy is ~7.5 ms; msgpack and the client's decode add roughly 10 ms each.
+
+The worker copies through a reused pinned buffer, with one device sync per collect, and fills each
+payload's buffer from a few threads so the fresh memory is faulted in in parallel (~13.8 ms before,
+~7.5 ms after; one 311 MB tensor: ~60 ms before, ~35 ms after). The pinned buffer is capped at 128 MiB
+per process; a larger tensor streams through it in pieces. `IE_PAYLOAD_PINNED_MIB` in the worker's
+environment sets the cap, and `IE_PAYLOAD_PINNED_MIB=0` turns staging off.
+
+Sending less beats sending it faster. `project` sends `[n, k]` values instead of activations, and
+`project_top` sends only each token's `top_n` largest values and their ids
+([USAGE.md](USAGE.md#only-the-strongest-features)). For a 24576-feature SAE, `top_n=32` is 384 bytes
+a token against 98 KB of dense values.
+
 ## Quantization support
 
 Because hooks read/write *activations* (which `transformers` dequantizes to a compute dtype at
@@ -305,5 +342,104 @@ matmul. See [GRADIENTS.md](GRADIENTS.md#quantization-capture-does-not-care-the-b
 
 New quantized model? Validate `eager` against an independent implementation before wiring it in — a
 quantized load that returns plausible logits is not evidence that the captured activations are right.
+
+## MoE expert neurons
+
+What the rebuilt MoE points ([USAGE.md](USAGE.md#moe-expert-neurons)) cost, and how close they come
+to the kernel they stand in for. The harness is `benchmarks/moe_expert_neurons.py`.
+
+**Closure** recombines the rebuilt activations (down projection, then routing weights) and compares
+the result with the fused kernel's own output on the same engine. The table gives relative Frobenius
+error per layer.
+
+| model | weights | layers | closure |
+|---|---|---|---|
+| OLMoE-1B-7B | bf16 | 0 / 7 / 15 | 0.31 / 0.44 / 0.38% |
+| gpt-oss-20b | MXFP4 | 0 / 5 / 12 / 23 | 0.32 / 0.39 / 0.38 / 0.32% |
+| Qwen3-30B-A3B-GPTQ-Int4 | GPTQ | 3 / 24 | 0.016 / 0.064% |
+| Qwen3-30B-A3B-AWQ (QuixiAI) | AWQ | 3 / 24 | 0.015 / 0.053% |
+| Qwen3-30B-A3B-Instruct-2507 w4a16 (RedHatAI) | compressed-tensors int4 | 3 / 24 | 0.24 / 0.52% |
+| Qwen3-30B-A3B-FP8-dynamic (RedHatAI) | compressed-tensors FP8, channel | 3 / 24 | 0.075 / 3.5% |
+| Qwen3-30B-A3B-FP8 (Qwen, and RedHatAI's FP8-block) | block FP8 | 3 / 24 | 3.3 / 5.2% |
+| Qwen3-30B-A3B-NVFP4 (RedHatAI) | compressed-tensors NVFP4 | 3 / 24 | 12 / 17% |
+| Qwen1.5-MoE-A2.7B int4 AutoRound (weiweiz1), RTX 5090 | AutoRound `auto_gptq` | 3 / 12 / 23 | 0.61 / 0.61 / 0.39% |
+| Inkling-2-Mini | NVFP4 / MXFP8 | visits 0 / 6 / 18 / 30 / 47 | 7.0 / 9.2 / 10.4 / 10.3 / 3.0% |
+
+Weight-only formats close to bf16 rounding. The FP8, NVFP4 and Inkling kernels also quantize the
+activations, which the rebuild keeps in bf16. On Inkling, emulating that rounding brings closure to
+0.8–3.2%. So `expert_act` is the unquantized activation of the quantized weights, not the exact value
+the down GEMM consumed.
+
+The decoders were also checked against independent code:
+* OLMoE: transformers on the same input agrees to 0.29%, with identical routing.
+* Inkling: transformers' own dequantization, on a 96 GB card.
+* AWQ: vLLM's AWQ dequantization kernel.
+* compressed-tensors NVFP4: the library's own dequantization.
+* bitsandbytes 4-bit (NF4 / FP4, single and double quantization) and HQQ (every packing, both axes,
+  `view_as_float`): exact against each library's dequantizer.
+
+Qwen1.5-MoE runs on vLLM's Transformers backend, whose MoE runner also runs the gated shared expert;
+its closure adds that expert, decoded from the same file (`test_autoround_experts_close_against_the_kernel`).
+
+Some formats have CPU tests but never ran on a GPU here. INT8 W8A8 has no vLLM kernel on SM120. The
+per-expert ModelOpt NVFP4 kernel needed a build the test image could not do. vLLM 0.35 cannot load
+bitsandbytes, HQQ or GGUF checkpoints at all (GGUF only through the separate `vllm-gguf-plugin`). The
+per-expert MXFP4 / MXFP8 layouts (compressed-tensors, AutoRound) have no MoE checkpoint small enough for
+a 32 GB card.
+
+**Tensor and expert parallel** (2 × RTX PRO 6000, closure at two layers) match one GPU:
+
+| model | TP=1 | TP=2 | TP=2 + EP |
+|---|---|---|---|
+| OLMoE-1B-7B | 0.34 / 0.40% | 0.17 / 0.40% | 0.36 / 0.43% |
+| gpt-oss-20b | 0.39 / 0.36% | 0.42 / 0.41% | 0.42 / 0.40% |
+| Qwen3-30B-A3B-FP8 | 3.3 / 5.2% | 3.3 / 5.2% | 3.3 / 5.2% |
+
+**`vllm-static` against hooked.** Each test ran the same prompt plus four greedy decode steps.
+* Inkling: static keeps vLLM's own graphs, as on other softmax trunks, and matches the hooked engine
+  bit for bit once both run the prompt in a step of the same row count: `resid_post` and the expert
+  points, for the prompt and for decode steps. Against a single-request hooked prompt it differs at
+  about half the prompt lengths 1–64 (9–15, 25–31, 33–36, 41–47, 57–63), by 3.5–8.5% on `resid_post`
+  at the last visit. Plain `vllm.LLM` with its default graphs differs from `enforce_eager=True` at the
+  same lengths, digit for digit: Inkling's prefill is not batch-invariant. A graph pads the step to
+  its captured row count, some of Inkling's GEMMs round differently with the row count, and the
+  looped trunk amplifies it. Eager with a second prompt filling the step to the same row count
+  matches the graphed run bit for bit
+  ([vllm#75497](https://github.com/vllm-project/vllm/issues/75497)). The same happens to any prompt
+  that shares a step with others, graphs or not. Results independent of the batch need
+  `VLLM_BATCH_INVARIANT=1` (SM120 support is in the open
+  [vllm#70529](https://github.com/vllm-project/vllm/pull/70529) and
+  [vllm#70471](https://github.com/vllm-project/vllm/pull/70471)).
+* gpt-oss: matches exactly at layer 0. At layers 12 and 23 the residual stream already differs
+  before the block (2.7–3.3%), because graph and eager vLLM run different kernels.
+
+**Generation.** Inkling-2-Mini on one RTX PRO 6000, batch 1, a 67-token prompt and 128 generated
+tokens, 4 visits, ms per decode step:
+
+| backend | no capture | `resid_post` × 4 | `expert_act` × 4 |
+|---|---|---|---|
+| `vllm` (hooked, eager) | 29.1 | 32.3 | 35.1 |
+| `vllm-static` (graphs) | 6.3 | 6.4 | 9.6 |
+
+Static keeps vLLM's graphs on Inkling (it used to pin decode-only graphs, which left expert reads
+prompt only and ran every prompt eagerly), so a static prompt is a graphed one too: a 512-token
+prompt, 4 visits, takes 44 ms static against 76 ms hooked with `resid_post`, and 89 ms static
+against 218 ms hooked with `expert_act`.
+
+**Prefill.** 8 × 512 tokens, 4 hooked layers, RTX 5090. Capture adds 16% on Inkling-2-Mini and 12% on
+gpt-oss-20b. Three things keep the cost down:
+
+* **Sorting by expert.** The rebuild sorts the routed `(token, slot)` pairs by expert, then runs one
+  GEMM per expert used.
+* **A fused activation.** The activation runs as one compiled kernel.
+* **A cache of decoded weights.** A quantized layer's decoded `w13` is kept on the GPU wherever it
+  fits: 1.27 GiB per Inkling physical layer, 1.06 GiB per gpt-oss layer. The decision waits until
+  vLLM has allocated its KV cache, so the cache never takes from it.
+  `INTERP_ENGINE_EXPERT_WEIGHT_CACHE=1` or `=0` forces the cache on or off. Without it, gpt-oss pays
+  the MXFP4 decode on every call (+116% instead of +12%).
+
+When every request at a layer asks for only a few `(expert, unit)` neurons (`capture_expert_neurons`),
+the worker rebuilds just those. Three neurons on Inkling cost 0.4–0.7 ms per call, against 5–10 ms for
+the whole layer.
 
 [← back to the interp-engine README](../README.md)

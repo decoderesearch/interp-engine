@@ -274,10 +274,12 @@ def test_fp8_on_load_reaches_vllm_as_an_engine_argument():
     assert "quantization_config" not in m.kwargs
 
 
-def test_nf4_on_load_names_vllm_its_own_word_for_it():
-    """vLLM calls in-flight NF4 ``bitsandbytes``; the sizer's name is the scheme, not the library."""
-    m = _load(backend="vllm-static", quantization="bnb-4bit")
-    assert m.kwargs["extra_vllm_kwargs"]["quantization"] == "bitsandbytes"
+@pytest.mark.parametrize("scheme", ["bnb-4bit", "bnb-8bit"])
+@pytest.mark.parametrize("backend", ["vllm", "vllm-static"])
+def test_bitsandbytes_on_vllm_is_refused_naming_fp8(scheme, backend):
+    """vLLM 0.35 has no ``bitsandbytes`` quantization method, so the engine would die at start."""
+    with pytest.raises(ValueError, match="fp8"):
+        _load(backend=backend, quantization=scheme)
 
 
 @pytest.mark.parametrize(("scheme", "flag"), [("bnb-4bit", "load_in_4bit"), ("bnb-8bit", "load_in_8bit")])
@@ -292,11 +294,6 @@ def test_fp8_on_eager_is_refused_with_the_way_forward():
     """Not dropped, not forwarded to a constructor that would TypeError: refused, naming vLLM."""
     with pytest.raises(ValueError, match="vLLM backend"):
         _load(backend="eager", quantization="fp8")
-
-
-def test_bnb_8bit_on_vllm_is_refused_naming_the_4_bit_scheme():
-    with pytest.raises(ValueError, match="bnb-4bit"):
-        _load(backend="vllm", quantization="bnb-8bit")
 
 
 def test_an_unknown_scheme_is_refused_naming_the_known_ones():

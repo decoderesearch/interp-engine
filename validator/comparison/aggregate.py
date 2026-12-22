@@ -219,6 +219,38 @@ def _metrics_for(kind: str, a: np.ndarray, b: np.ndarray, ref_dtype: str = "", e
     return {**_metrics(a[~hidden_ref], b[~hidden_eng]), "masked_out": int(hidden_ref.sum())}
 
 
+def _expert_dense(
+    point: str, layer: int | None, ref_arrays: dict, eng_arrays: dict, ref: np.ndarray, eng: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Both sides of an MoE slot point, scattered onto the experts either side used.
+
+    A slot point is ``[tokens, top_k, ...]`` in whatever order the engine listed each token's experts,
+    and two engines can agree on every choice while listing them differently, so the slots are
+    re-keyed by expert through each side's own ``expert_indices``: a ``[tokens, n_used, ...]`` array
+    over the union of experts either side routed to, zero where a token did not go. ``expert_indices``
+    itself becomes the 0/1 routing mask. Returned as captured when either side has no indices for the
+    layer or the token counts differ, so the shape check reports that instead.
+    """
+    key = dump_key("expert_indices", layer)
+    ri, ei = ref_arrays.get(key), eng_arrays.get(key)
+    if ri is None or ei is None or ri.shape != ei.shape or ri.ndim != 2:
+        return ref, eng
+    ri, ei = ri.astype(np.int64), ei.astype(np.int64)
+    used = np.union1d(ri.ravel(), ei.ravel())
+
+    def dense(idx: np.ndarray, vals: np.ndarray) -> np.ndarray:
+        out = np.zeros((idx.shape[0], used.size, *vals.shape[2:]), dtype=np.float32)
+        rows = np.broadcast_to(np.arange(idx.shape[0])[:, None], idx.shape)
+        out[rows, np.searchsorted(used, idx)] = vals
+        return out
+
+    if point == "expert_indices":
+        return dense(ri, np.ones(ri.shape)), dense(ei, np.ones(ei.shape))
+    if ref.shape[:2] != ri.shape or eng.shape[:2] != ei.shape:
+        return ref, eng
+    return dense(ri, ref), dense(ei, eng)
+
+
 def _magnitude_ok(rel: float, m: dict) -> bool:
     """Whether the two tensors agree in *size*, which cosine similarity cannot answer.
 
@@ -511,9 +543,14 @@ def compute_results(dumps: str, models=MODELS) -> dict:
                         model_entry["cells"][cell_id] = cell
                         continue
                     tier = pair_tier(REFERENCE, engine)
+                    ref_scored = ref
+                    if pmeta["kind"] == "expert_slots":
+                        ref_scored, eng_arr = _expert_dense(
+                            point, layer, ref_arrays, arrays_by_engine.get(engine, {}), ref, eng_arr
+                        )
                     metrics = _metrics_for(
                         pmeta["kind"],
-                        ref,
+                        ref_scored,
                         eng_arr,
                         ref_dtype=dtypes.get(REFERENCE, ""),
                         eng_dtype=dtypes.get(engine, ""),

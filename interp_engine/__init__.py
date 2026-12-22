@@ -23,6 +23,7 @@ from interp_engine.api import (
     FinalNormFold,
     ProjectedGeneration,
     ProjectionStep,
+    TopProjection,
 )
 from interp_engine.arch import (
     ArchSpec,
@@ -306,6 +307,7 @@ __all__ = [
     "FinalNormFold",
     "ProjectedGeneration",
     "ProjectionStep",
+    "TopProjection",
     "from_saelens",
     "linear_probe",
     "load_sae",

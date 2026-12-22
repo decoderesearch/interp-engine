@@ -1,5 +1,5 @@
 {
-  "captured_at": "2026-09-22",
+  "captured_at": "2026-12-17",
   "device": "cuda",
   "dtype": "float32",
   "engine": "eager",
@@ -8,43 +8,15 @@
   "points": {},
   "reason": "",
   "reference": "eager",
-  "reference_gaps": [
-    {
-      "engines": [
-        "tlens_v3"
-      ],
-      "expected": "sparse block: a routed MLP has no single pre-activation or gate: each expert has its own, and the families that fuse their expert banks have no module boundary at either. eager refuses the point rather than returning one expert's tensor under a whole-layer name; TransformerLens 3's bridge returns the fused bank's, which is a different quantity",
-      "layers": [
-        0,
-        12,
-        18,
-        23
-      ],
-      "point": "mlp_act"
-    },
-    {
-      "engines": [
-        "tlens_v3"
-      ],
-      "expected": "sparse block: a routed MLP has no single pre-activation or gate: each expert has its own, and the families that fuse their expert banks have no module boundary at either. eager refuses the point rather than returning one expert's tensor under a whole-layer name; TransformerLens 3's bridge returns the fused bank's, which is a different quantity",
-      "layers": [
-        0,
-        12,
-        18,
-        23
-      ],
-      "point": "mlp_pre"
-    }
-  ],
+  "reference_gaps": [],
   "run": {
-    "date_utc": "2026-09-22T22:26:29+00:00",
+    "date_utc": "2026-12-17T07:52:43+00:00",
     "dtype_note": "engines load the checkpoint's native dtype (dtype='auto'); SGLang serves bf16 only (float32 unsupported), so a float32-native model's SGLang cell is a cross-dtype fused case.",
     "eager_only": false,
     "gpu": {
-      "capability": "9.0",
-      "count": 2,
-      "memory_total": "143771 MiB",
-      "name": "2x NVIDIA H200"
+      "capability": "12.0",
+      "memory_total": "97887 MiB",
+      "name": "NVIDIA RTX PRO 6000 Blackwell Server Edition"
     },
     "native_dtype": "float32",
     "reference_status": {
@@ -65,13 +37,14 @@
   "verdict": "ref",
   "versions": {
     "interp_engine": {
-      "version": "1.11.1"
+      "commit": "5a84b2496158c4c38d9149f3a061d44e0f8fd6ed",
+      "version": "1.16.0"
     },
     "torch": {
-      "version": "2.14.0"
+      "version": "2.13.0"
     },
     "transformers": {
-      "version": "5.17.0"
+      "version": "5.27.0"
     }
   }
 }

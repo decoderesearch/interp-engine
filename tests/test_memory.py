@@ -1282,3 +1282,48 @@ def test_terms_are_attributed_to_one_side_each():
     assert est.pool_bytes + est.outside_bytes == est.total_bytes
     for term in est.terms:
         assert term.side in ("pool", "outside", "eager")
+
+
+# --- looped trunks (Inkling 2) ---------------------------------------------------------------------
+
+
+class _LoopConfig:
+    """Inkling 2 Mini's shape as transformers reports it: 24 decoder layers, 6-17 run three times."""
+
+    num_hidden_layers = 24
+    loop_layer_index_start = 6
+    loop_layer_index_end = 18
+    loop_num_passes = 3
+
+
+def test_a_looped_trunk_is_sized_per_visit() -> None:
+    kinds = tuple("full_attention" if i % 4 == 3 else "sliding_attention" for i in range(24))
+    visits, per_visit = mem.looped_layers(_LoopConfig(), 24, kinds)
+    assert visits == 48
+    assert per_visit is not None and len(per_visit) == 48
+    # Each pass of a core layer keeps its own cache, so its kind appears once per pass.
+    assert per_visit[6] == per_visit[18] == per_visit[30] == kinds[6]
+    assert per_visit[42:] == kinds[18:]
+
+
+def test_an_unlooped_trunk_is_left_alone() -> None:
+    class Plain:
+        num_hidden_layers = 24
+
+    assert mem.looped_layers(Plain(), 24, None) == (24, None)
+
+
+def test_static_buffers_and_kv_scale_with_visits_not_decoder_layers() -> None:
+    physical = facts(n_layers=24)
+    looped = mem.ModelMemoryFacts(**{**vars(physical), "n_layers": 48, "physical_layers": 24})
+    spec = mem.WorkloadSpec(backend="vllm-static", static_points=("resid_post",), max_num_batched_tokens=2048)
+    assert spec.static_elements(looped) == 2 * spec.static_elements(physical)
+    assert mem.kv_bytes_per_token(looped) == 2 * mem.kv_bytes_per_token(physical)
+
+
+def test_a_multimodal_floor_is_the_narrowest_batch_priced() -> None:
+    model = mem.ModelMemoryFacts(**{**vars(facts()), "min_batched_tokens": 8192})
+    spec = mem.WorkloadSpec(backend="vllm", max_num_batched_tokens=2048).with_defaults(model)
+    assert spec.max_num_batched_tokens == 8192
+    unconstrained = mem.WorkloadSpec(backend="vllm").with_defaults(facts())
+    assert unconstrained.max_num_batched_tokens == 2048

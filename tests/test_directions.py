@@ -413,3 +413,74 @@ def test_a_streamed_generation_sends_its_sets_once_and_pairs_each_position() -> 
     assert names.count("register_projection") == 1 and names.count("drain_projected") == 3
     assert ("collect_projected", ("rid", None, False)) in calls, "the final collect uses the held sets"
     assert names[-2:] == ["release_projection", "unregister"]
+
+
+# --- project_top: the largest values per row, selected where the rows are ----------------------
+def test_top_of_is_topk_largest_first_with_int64_ids() -> None:
+    values = _rows(N, 9)
+    ids, top = directions.top_of(values, 3)
+    want = torch.topk(values, 3, dim=-1)
+    assert ids.dtype == torch.int64 and tuple(ids.shape) == (N, 3)
+    torch.testing.assert_close(top, want.values)
+    torch.testing.assert_close(values.gather(-1, ids), top)
+    ids, top = directions.top_of(values[:, :2], 5)
+    assert tuple(ids.shape) == tuple(top.shape) == (N, 2), "a set narrower than top_n keeps all k"
+
+
+@pytest.mark.parametrize("bad", [0, -1, 2.5, True])
+def test_top_n_must_be_a_positive_int(bad: Any) -> None:
+    with pytest.raises(ValueError, match="top_n"):
+        directions.check_top_n(bad)
+
+
+@pytest.mark.parametrize("static", [False, True])
+def test_the_worker_sends_only_the_top_n_and_their_ids(monkeypatch: pytest.MonkeyPatch, static: bool) -> None:
+    rows = {"resid_post.3": _rows(N, D)}
+    monkeypatch.setattr(worker_project, "collect_static_rows" if static else "collect_request_rows", lambda w, r: rows)
+    wide, probe = _encoder(8), DirectionSet("resid_post.3", _rows(1, D, seed=4))
+    wire = [{**directions.to_wire(wide), "top_n": 3}, directions.to_wire(probe)]
+    out = worker_project.worker_collect_projected(object(), "rid", wire, static)
+    assert set(out) == {"0", "0.ids", "1"}, "a set without top_n is sent whole, as project sends it"
+    dense = directions.apply_set(rows["resid_post.3"], wide)
+    ids, top = directions.top_of(dense, 3)
+    assert torch.equal(decode_tensor_payload(out["0.ids"]), ids)
+    torch.testing.assert_close(decode_tensor_payload(out["0"]), top)
+    torch.testing.assert_close(decode_tensor_payload(out["1"]), directions.apply_set(rows["resid_post.3"], probe))
+
+
+def test_the_client_decodes_the_worker_s_top_n() -> None:
+    dense = _rows(N, 8)
+    ids, top = directions.top_of(dense, 3)
+    model, seen = _vllm({"0": encode_tensor_payload(top), "0.ids": encode_tensor_payload(ids)})
+    got = asyncio.run(model.project_top(list(range(N)), [_encoder(8)], top_n=3))
+    assert seen[0]["sets"][0]["top_n"] == 3, "top_n rides with the wired set"
+    assert torch.equal(got[0].ids, ids)
+    torch.testing.assert_close(got[0].values, top)
+
+
+def test_a_worker_older_than_project_top_sends_every_value_and_the_client_selects() -> None:
+    dense = _rows(N, 8)
+    model, _ = _vllm({"0": encode_tensor_payload(dense)})
+    got = asyncio.run(model.project_top(list(range(N)), [_encoder(8)], top_n=3))
+    ids, top = directions.top_of(dense, 3)
+    assert torch.equal(got[0].ids, ids)
+    torch.testing.assert_close(got[0].values, top)
+
+
+def test_project_top_refuses_a_bad_top_n_before_any_forward() -> None:
+    model, seen = _vllm({})
+    with pytest.raises(ValueError, match="top_n"):
+        asyncio.run(model.project_top(list(range(N)), [_encoder()], top_n=0))
+    assert seen == []
+
+
+def test_a_capture_side_backend_selects_after_projecting() -> None:
+    class _Capturing:
+        async def capture(self, ids: Any, points: list[Address], *, steering_spec: Any = None) -> dict:
+            return dict.fromkeys(points, _rows(len(ids), D))
+
+    s = _encoder(8)
+    got = asyncio.run(directions.project_top_by_capture(_Capturing(), [1, 2, 3], [s], 2))
+    ids, top = directions.top_of(directions.apply_set(_rows(3, D), s), 2)
+    assert torch.equal(got[0].ids, ids)
+    torch.testing.assert_close(got[0].values, top)

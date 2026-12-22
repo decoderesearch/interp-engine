@@ -27,7 +27,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
-from transformers import AutoConfig
+
+from interp_engine.hf_config import AutoConfig
 
 if TYPE_CHECKING:
     # Type-only for transformers 4.57 compatibility; see the note in ``model.py``.

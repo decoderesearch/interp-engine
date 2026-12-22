@@ -16,7 +16,7 @@ from interp_engine.vllm_capture._hooks import (
     _make_pre_hook,
     _make_tensor_recorder,
 )
-from interp_engine.vllm_capture._payload import encode_tensor_payload
+from interp_engine.vllm_capture._payload import encode_payload_dict
 from interp_engine.vllm_capture._tp import gather_capture
 from interp_engine.vllm_capture._tree import (
     _GLOBAL_POINTS,
@@ -33,6 +33,14 @@ from interp_engine.vllm_capture._tree import (
 )
 from interp_engine.vllm_capture.loop import gate, layer_at
 from interp_engine.vllm_capture.mhc import mhc_taps, require_available
+from interp_engine.vllm_capture.moe_experts import (
+    EXPERT_POINTS,
+    adapter_for,
+    decompose_call,
+    find_moe_block,
+    globally_steered,
+    require,
+)
 
 # --- worker-side entry points (run via collective_rpc) -----------------------
 #
@@ -86,7 +94,9 @@ def worker_resolvable_points(worker: object, points: list[str]) -> dict[str, str
             out[key] = "worker-hook capture needs a layer index"
             continue
         try:
-            if address.name in MHC_KERNEL_POINTS:
+            if address.name in EXPERT_POINTS and address.layer is not None:
+                require(*find_moe_block(layer_at(model, address.layer, layers)), address.name)
+            elif address.name in MHC_KERNEL_POINTS:
                 # Carried by no module, so the presence question is the only one there is: whether
                 # this layer has hyper-connections at all, and whether its tree calls the kernels
                 # this backend wraps.
@@ -96,7 +106,7 @@ def worker_resolvable_points(worker: object, points: list[str]) -> dict[str, str
                 _resolve_global_module(model, address.name)
             else:
                 resolve_capture_module(model, layer_at(model, address.layer, layers), address.name)
-        except (RuntimeError, AttributeError, ValueError, IndexError) as exc:
+        except (RuntimeError, AttributeError, ValueError, IndexError, NotImplementedError) as exc:
             out[key] = f"{type(exc).__name__}: {exc}"
         else:
             out[key] = ""
@@ -128,6 +138,23 @@ def worker_install_capture(worker: object, points: list[str], accumulate: bool =
         if address.layer is None and name not in _GLOBAL_POINTS:
             raise ValueError(f"vLLM worker-hook capture needs a layer index; got {format_address(address)}.")
         key = format_address(address)
+        if name in EXPERT_POINTS and address.layer is not None:
+            # Rebuilt at the MoE block from its input (`moe_experts`); uncached here, since this path
+            # has no forward counter to key a shared rebuild on, so each expert point pays its own.
+            visit = layer_at(model, address.layer, layers)
+            block, kind = find_moe_block(visit)
+            require(block, kind, name)
+            recorder = _make_tensor_recorder(store, key, accumulate, None)
+
+            def _expert_pre(_m, args, kwargs, block=block, kind=kind, name=name, recorder=recorder, at=address.layer):  # noqa: ANN001
+                decomp = decompose_call(
+                    block, kind, args, kwargs, acts=name == "expert_act", pre=name in ("expert_gate", "expert_up")
+                )
+                # Under a global steer here (`set_steering`), the activation the block's output carries.
+                recorder(globally_steered(block, at, adapter_for(block, kind), decomp).point(name))
+
+            handles.append(block.register_forward_pre_hook(gate(visit, _expert_pre), with_kwargs=True))
+            continue
         if name in MHC_KERNEL_POINTS:
             # Not a module hook at all: the tensor is a local of the decoder layer's forward, so the
             # tap is on the mHC kernel the layer calls. The handle removes like any other, which is
@@ -191,10 +218,10 @@ def worker_collect_capture(worker: object) -> dict[str, tuple]:
         h.remove()
     worker._np_capture = None  # type: ignore[attr-defined]
     model = _worker_model(worker)
-    out: dict[str, tuple] = {}
+    out: dict[str, torch.Tensor] = {}
     # Gathered before scaled: under tensor parallelism a head- or neuron-wide point arrives as this
     # rank's shard, and every rank runs this collect, so the all-gather is a legal collective here.
     for key, value in store.items():
         tensor = torch.cat(value, dim=0) if isinstance(value, list) else value
-        out[key] = encode_tensor_payload(scale_capture(model, key, gather_capture(model, key, tensor)))
-    return out
+        out[key] = scale_capture(model, key, gather_capture(model, key, tensor))
+    return encode_payload_dict(out)

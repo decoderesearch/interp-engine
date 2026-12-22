@@ -207,6 +207,24 @@ export function formulaFor(
         note: "Whether the softmax runs before or after selection, and whether the survivors are renormalized, is per checkpoint — every convention yields k weights summing to 1, so a guess would be plausible and silently wrong.",
       };
 
+    case "expert_act":
+      return {
+        expr: "expert_act[i] = act(expert_gate[i]) ⊙ expert_up[i]",
+        note: "No module returns it — vLLM's fused kernel never materializes it — so it is rebuilt at the MoE block from the block's input and the experts' own weights. act is the family's own (gpt-oss clamps, Inkling softcaps); it is positive exactly where expert_gate is.",
+      };
+
+    case "expert_gate":
+      return {
+        expr: "expert_gate[i] = W_gate[e_i] @ mlp_in,  e_i = expert_indices[i]",
+        note: "The gate half of the experts' first GEMM, from the same rebuild as expert_act, before any clamp or softcap. The gate is open where it is > 0.",
+      };
+
+    case "expert_up":
+      return {
+        expr: "expert_up[i] = W_up[e_i] @ mlp_in,  e_i = expert_indices[i]",
+        note: "The up half of the experts' first GEMM, from the same rebuild as expert_act.",
+      };
+
     case "mlp_out":
       if (!ctx.isMoe) return { expr: "mlp_out = W_down @ mlp_act" };
       return {

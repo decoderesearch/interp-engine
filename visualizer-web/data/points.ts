@@ -306,9 +306,7 @@ export const POINTS: PointSpec[] = [
     role: "route",
     description:
       "The k selected weights, renormalized as the checkpoint does it, in the router's ranking order.",
-    vllm: "none",
-    vllmNote:
-      "unreachable: the top-k happens inside the FusedMoE kernel, which takes the logits and returns the combined output with the selection never materialized",
+    vllm: "hooks",
     requires: ["moe"],
   },
   {
@@ -316,10 +314,39 @@ export const POINTS: PointSpec[] = [
     scope: "layer",
     width: "routing",
     role: "route",
-    description: "Which experts each token was routed to. Integer-valued.",
-    vllm: "none",
-    vllmNote:
-      "see expert_weights; integer-valued, so it is the one point that is not a differentiable activation",
+    description:
+      "Which experts each token was routed to. Integer-valued.",
+    vllm: "hooks",
+    requires: ["moe"],
+  },
+  {
+    name: "expert_act",
+    scope: "layer",
+    width: "expert_neurons",
+    role: "mlp",
+    description:
+      "Each picked expert's hidden neurons, act(gate) · up, one row per routing slot: [tokens, top_k, d_expert]. The MoE counterpart of mlp_act, before the down projection and the routing weight.",
+    vllm: "hooks",
+    requires: ["moe"],
+  },
+  {
+    name: "expert_gate",
+    scope: "layer",
+    width: "expert_neurons",
+    role: "mlp",
+    description:
+      "Each picked expert's gate projection, before the activation (no clamp or softcap), one row per routing slot: [tokens, top_k, d_expert]. The MoE counterpart of mlp_pre; the gate is open where it is > 0. Capture-only.",
+    vllm: "hooks",
+    requires: ["moe"],
+  },
+  {
+    name: "expert_up",
+    scope: "layer",
+    width: "expert_neurons",
+    role: "mlp",
+    description:
+      "Each picked expert's up projection, before the activation, one row per routing slot: [tokens, top_k, d_expert]. The MoE counterpart of mlp_pre_linear. Capture-only.",
+    vllm: "hooks",
     requires: ["moe"],
   },
   {

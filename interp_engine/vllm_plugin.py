@@ -61,6 +61,7 @@ from interp_engine.vllm_capture import (
     worker_drain_request,
     worker_drain_static,
     worker_embed_rows,
+    worker_expert_shape,
     worker_final_norm_fold,
     worker_install_capture,
     worker_install_lens_intervention,
@@ -71,6 +72,7 @@ from interp_engine.vllm_capture import (
     worker_lm_head_rows,
     worker_register_attn,
     worker_register_capture,
+    worker_register_expert_selection,
     worker_register_projection,
     worker_register_static_capture,
     worker_register_static_write,
@@ -244,8 +246,16 @@ class InterpWorkerExtension:
     def register_capture(self, req_id: str, points: list[str]) -> None:
         return worker_register_capture(self, req_id, points)
 
-    def collect_request(self, req_id: str) -> dict[str, tuple]:
-        return worker_collect_request(self, req_id)
+    def collect_request(
+        self, req_id: str, rows: list[int] | None = None, n_prompt: int | None = None
+    ) -> dict[str, tuple]:
+        return worker_collect_request(self, req_id, rows, n_prompt)
+
+    def register_expert_selection(self, req_id: str, selection: dict[int, list[int]]) -> None:
+        worker_register_expert_selection(self, req_id, selection)
+
+    def expert_shape(self, layer: int) -> tuple[int, int]:
+        return worker_expert_shape(self, layer)
 
     def drain_request(self, req_id: str) -> dict[str, tuple]:
         return worker_drain_request(self, req_id)

@@ -74,6 +74,25 @@ def _tau(tau: torch.Tensor | None, n: int) -> torch.Tensor | None:
     return flat[:n] if flat.numel() >= n else None
 
 
+def _live_rows(attn: Any, pass_idx: int, n: int) -> int:
+    """How many of this forward's ``n`` rows are real tokens.
+
+    A piecewise CUDA graph runs the forward padded up to its captured size (13 prompt tokens run as
+    16), and the kernel's tensors carry the padding; the attention metadata says how many rows are
+    live. Without this the pattern came back ``[heads, 16, 16]`` for a 13-token prompt. Eager forwards
+    and decode-only graphs never pad a prefill, so there the answer is ``n``.
+    """
+    try:
+        from vllm.forward_context import get_forward_context  # pyright: ignore[reportMissingImports]
+
+        metadata = get_forward_context().attn_metadata
+        layer_name, _ = attn._pass_cache(pass_idx)
+        live = getattr(metadata.get(layer_name), "num_actual_tokens", None) if isinstance(metadata, dict) else None
+    except Exception:  # noqa: BLE001 - no forward context (a profiling run, the CPU tests): nothing padded
+        return n
+    return min(n, int(live)) if live else n
+
+
 def _cached_kv(attn: Any, pass_idx: int, n: int) -> tuple[torch.Tensor, torch.Tensor] | None:
     """The ``[n, kv_heads, head_dim]`` key and value rows the prologue wrote for this forward's tokens."""
     from vllm.forward_context import get_forward_context  # pyright: ignore[reportMissingImports]
@@ -120,13 +139,14 @@ def tapped_inner_attention(attn: Any, original: Any, current_visit: Any, pinned:
         want_z, want_v, want_attn = wants(taps["z"]), wants(taps["value"]), wants(visit.attn_tap)
         if not (want_z or want_v or want_attn):
             return
-        output, gate = a["output"], a["gate"]
-        n = output.shape[0]
+        pass_idx = int(a.get("pass_idx", 0) or 0)
+        n = _live_rows(attn, pass_idx, a["output"].shape[0])
+        output, gate = a["output"][:n], a["gate"][:n]
         if want_z:
             taps["z"]((output.float() / torch.sigmoid(gate.float())).to(output.dtype))
         if not (want_v or want_attn):
             return
-        kv = _cached_kv(attn, int(a.get("pass_idx", 0) or 0), n)
+        kv = _cached_kv(attn, pass_idx, n)
         if kv is None:
             return  # a profiling run: no metadata, nothing written to the cache
         k, v = kv
@@ -135,14 +155,14 @@ def tapped_inner_attention(attn: Any, original: Any, current_visit: Any, pinned:
         if want_attn:
             heads, head_dim = attn.num_heads, attn.head_dim
             tau = None if attn.is_local else _tau(a.get("tau"), n)
-            q = a["q"].float().view(n, heads, head_dim) * attn.q_scale.float()
+            q = a["q"][:n].float().view(n, heads, head_dim) * attn.q_scale.float()
             q = _l2_clip(q, attn.qk_clip)
-            r = a["r"].float().view(n, heads, attn.d_rel) * attn.r_scale.float()
+            r = a["r"][:n].float().view(n, heads, attn.d_rel) * attn.r_scale.float()
             r = _l2_clip(r, attn.rel_clip)
             if tau is not None:
                 q, r = q * tau[:, None, None], r * tau[:, None, None]
             rel = r @ attn.rel_logits_proj.float()  # [n, heads, rel_extent]
-            visit.attn_tap(q, k, v, a["sinks"].float().view(n, heads), rel, a["positions"][:n])
+            visit.attn_tap(q, k, v, a["sinks"][:n].float().view(n, heads), rel, a["positions"][:n])
 
     try:
         from vllm.compilation.breakable_cudagraph import (  # pyright: ignore[reportMissingImports]

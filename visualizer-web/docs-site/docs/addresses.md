@@ -55,9 +55,9 @@ legacy `"resid_post:5"` spelling raises too.
 Only unreserved URL characters are emitted, so an address needs no escaping in a query string, no
 quoting in a shell, and is a legal filename everywhere.
 
-## The 41 points
+## The 44 points
 
-27 on every model, and 14 more that need a hyper-connection trunk or a looped one. Width is what the last axis
+30 on every model, and 14 more that need a hyper-connection trunk or a looped one. Width is what the last axis
 counts.
 
 | point                       | width                   | what it is                                                        |
@@ -82,6 +82,9 @@ counts.
 | `router_logits`             | `n_experts`             | the MoE router's output                                           |
 | `expert_weights`            | `n_experts`             | the top-k gate weights, in the router's ranking order             |
 | `expert_indices`            | `n_experts`             | which experts were picked; the one integer-valued point           |
+| `expert_act`                | `top_k * d_expert`      | each picked expert's neurons, one row per routing slot            |
+| `expert_gate`               | `top_k * d_expert`      | each picked expert's gate projection, before the activation       |
+| `expert_up`                 | `top_k * d_expert`      | each picked expert's up projection, before the activation         |
 | `mlp_out`                   | `d_model`               | the MLP's raw module output                                       |
 | `mlp_out_post`              | `d_model`               | the MLP's residual contribution                                   |
 | `resid_post`                | `d_model`               | the residual leaving the block                                    |

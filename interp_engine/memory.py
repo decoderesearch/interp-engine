@@ -778,7 +778,7 @@ QUANTIZATIONS: dict[str, OnLoadQuantization] = {
         eager_config={"load_in_8bit": True},
         refusals={
             "*": (
-                "vLLM's in-flight bitsandbytes is 4-bit only; use quantization='bnb-4bit' or quantization='fp8' there"
+                "vLLM 0.35 has no bitsandbytes method; use quantization='fp8' there, or the eager backend for bitsandbytes"
             ),
         },
         why="LLM.int8 through bitsandbytes: the one 8-bit scheme with a backward pass",
@@ -786,11 +786,13 @@ QUANTIZATIONS: dict[str, OnLoadQuantization] = {
     "bnb-4bit": OnLoadQuantization(
         name="bnb-4bit",
         width=0.5625,
-        backends=(*VLLM_BACKENDS, "eager"),
-        vllm_name="bitsandbytes",
+        backends=("eager",),
+        vllm_name="",
         eager_config={"load_in_4bit": True, "bnb_4bit_quant_type": "nf4"},
-        refusals={},
-        why="NF4 through bitsandbytes, on both backends, and with a backward pass on eager",
+        refusals={
+            "*": "vLLM 0.35 has no bitsandbytes method; use quantization='fp8' there, or the eager backend for bitsandbytes"
+        },
+        why="NF4 through bitsandbytes, with a backward pass (eager only: vLLM 0.35 dropped bitsandbytes)",
     ),
 }
 
@@ -809,7 +811,7 @@ def quantization_refusal(quantization: str, backend: str) -> str:
 
 
 #: vLLM's spelling of each on-load scheme back to this module's, for the engine's own sizing in
-#: ``vllm_capture/static.py``: ``quantization="bitsandbytes"`` there is in-flight NF4, ``bnb-4bit`` here.
+#: ``vllm_capture/static.py``. Only ``fp8`` has one: vLLM 0.35 has no ``bitsandbytes`` method.
 VLLM_QUANTIZATION_NAMES: dict[str, str] = {
     scheme.vllm_name: name for name, scheme in QUANTIZATIONS.items() if scheme.vllm_name
 }
@@ -1486,6 +1488,14 @@ class ModelMemoryFacts:
     #: both stay at the model dtype under every on-load scheme and a tied pair is one matrix, not two.
     #: False when unknown, which charges the second matrix -- the direction that does not OOM.
     tied_embeddings: bool = False
+    #: The ``max_num_batched_tokens`` vLLM will not boot this checkpoint below (8192 on a multimodal
+    #: wrapper, :func:`interp_engine.facts.min_batched_tokens`); 0 when unconstrained. The engine raises
+    #: a smaller ask to it, so sizing at the smaller value prices buffers that are never that small.
+    min_batched_tokens: int = 0
+    #: On a looped trunk (Inkling 2), the decoder layers in the checkpoint. :attr:`n_layers` is then the
+    #: visit count, which is what every per-layer cost here scales with: each loop pass keeps its own KV
+    #: cache for the core layers, and static taps, the lens and the activations are all per visit.
+    physical_layers: int = 0
 
     @property
     def kv_width(self) -> int:
@@ -1991,7 +2001,10 @@ class WorkloadSpec:
         return replace(
             self,
             max_model_len=max_len,
-            max_num_batched_tokens=self.max_num_batched_tokens or (8192 if self.backend == "vllm-static" else 2048),
+            max_num_batched_tokens=max(
+                self.max_num_batched_tokens or (8192 if self.backend == "vllm-static" else 2048),
+                facts.min_batched_tokens,
+            ),
             max_num_seqs=self.max_num_seqs or 256,
             gpu_memory_utilization=self.gpu_memory_utilization or 0.9,
             dtype=self.dtype or "auto",
@@ -2748,6 +2761,31 @@ def _vllm_advice(
 # ------------------------------------------------------------------- model resolution
 
 
+def looped_layers(
+    config: Any, n_layers: int, layer_types: tuple[str, ...] | None
+) -> tuple[int, tuple[str, ...] | None]:
+    """``(visits, kinds per visit)`` on a looped trunk, else ``(n_layers, layer_types)`` unchanged.
+
+    A looped trunk runs its core layers once per pass, and vLLM and transformers both give every pass
+    its own copy of those layers' KV cache (transformers appends ``passes - 1`` copies of the core's
+    cache layers; vLLM keeps per-pass conv states and caches). So for memory a visit is a layer: the
+    KV term, the static tap buffers (one per visit), the lens and the eager activations all scale with
+    the visit count, 48 on Inkling 2 Mini rather than its 24 decoder layers.
+    """
+    from interp_engine.loop import loop_plan
+
+    try:
+        plan = loop_plan(config, n_blocks=n_layers or None)
+    except (TypeError, ValueError):
+        plan = None
+    if plan is None:
+        return n_layers, layer_types
+    kinds = None
+    if layer_types and len(layer_types) >= plan.n_blocks:
+        kinds = tuple(str(layer_types[layer]) for layer, _pass in plan.visits)
+    return plan.n_visits, kinds
+
+
 def model_memory_facts(
     hf_model_id: str,
     *,
@@ -2768,7 +2806,7 @@ def model_memory_facts(
 
     if config is None:
         try:
-            from transformers import AutoConfig
+            from interp_engine.hf_config import AutoConfig
 
             config = AutoConfig.from_pretrained(hf_model_id, token=token, trust_remote_code=trust_remote_code)
         except Exception:
@@ -2798,10 +2836,13 @@ def model_memory_facts(
     f = facts_mod.resolve_facts(config)
     cfg = facts_mod.text_config(config)
     intermediate = int(getattr(cfg, "intermediate_size", 0) or 0) or 4 * max(f.d_model, 1)
+    n_layers, layer_types = looped_layers(config, f.n_layers, f.layer_types)
     return ModelMemoryFacts(
         model_id=hf_model_id,
         weights=weights,
-        n_layers=f.n_layers,
+        n_layers=n_layers,
+        physical_layers=f.n_layers if n_layers != f.n_layers else 0,
+        min_batched_tokens=facts_mod.min_batched_tokens(config) or 0,
         d_model=f.d_model,
         n_heads=f.n_heads,
         n_kv_heads=f.n_kv_heads,
@@ -2811,7 +2852,7 @@ def model_memory_facts(
         intermediate_size=intermediate,
         kv_latent_width=f.kv_latent_width,
         n_experts=f.n_experts,
-        layer_types=f.layer_types,
+        layer_types=layer_types,
         sliding_window=f.sliding_window,
         n_residual_streams=f.n_residual_streams,
         max_position_embeddings=int(getattr(cfg, "max_position_embeddings", 0) or 0),
@@ -2953,8 +2994,9 @@ def fit(
     else:
         contexts = [advertised, *[size for size in CONTEXT_LADDER if size < advertised]]
 
-    asked = max_num_batched_tokens or (8192 if backend == "vllm-static" else 2048)
-    batch_widths = [asked, *[size for size in CAPTURE_SIZES if size < asked]]
+    asked = max(max_num_batched_tokens or (8192 if backend == "vllm-static" else 2048), facts.min_batched_tokens)
+    # Below the checkpoint's floor vLLM raises the width back, so a narrower rung is not a real option.
+    batch_widths = [asked, *[size for size in CAPTURE_SIZES if facts.min_batched_tokens <= size < asked]]
 
     # Context-major: the largest context that fits is worth more than the widest prefill batch, because
     # too small a context refuses requests outright while a narrow batch only slows prefill down.

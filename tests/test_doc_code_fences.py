@@ -57,8 +57,12 @@ SAMPLE_DOCS = tuple(sorted(str(p.relative_to(ROOT)) for p in (ROOT / "visualizer
 
 #: Submodules the docs may import from directly. The package's own ``__init__`` says these two are
 #: reachable-but-not-re-exported on purpose (the worker RPC names, and the payload codecs), so a doc
-#: that shows tier-1 integration has to name them.
-ALLOWED_SUBMODULES = frozenset({"interp_engine.vllm_plugin", "interp_engine.vllm_capture"})
+#: that shows tier-1 integration has to name them. expert_neurons is the MoE expert-neuron
+#: client API (whole decompositions, chosen neurons, one-neuron steering), kept beside the
+#: top-level one because it is vLLM-shaped.
+ALLOWED_SUBMODULES = frozenset(
+    {"interp_engine.vllm_plugin", "interp_engine.vllm_capture", "interp_engine.expert_neurons"}
+)
 
 _FENCE = re.compile(r"^```(\w*)\n(.*?)^```", re.MULTILINE | re.DOTALL)
 

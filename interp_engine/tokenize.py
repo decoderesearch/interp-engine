@@ -646,6 +646,136 @@ class Tokenize:
         return hp, fs
 
 
+@dataclass(frozen=True)
+class TurnMarkers:
+    """The special tokens a chat template wraps each message in, learned by rendering it.
+
+    ``header`` opens a message (``<|im_start|>``, ``<start_of_turn>``, Inkling's
+    ``<|message_model|>`` / ``<|content_text|>``), ``footer`` closes one (``<|im_end|>``,
+    ``<|eot_id|>``, Inkling's ``<|end_message|>``), and ``reasoning_open`` / ``reasoning_close``
+    open and close a reasoning block in templates that mark reasoning with their own tokens rather
+    than ``<think>`` tags: Inkling's ``<|content_thinking|>`` (closed by its message footer, so no
+    close token of its own) and Gemma 4's ``<|channel>`` ... ``<channel|>``.
+    """
+
+    header: frozenset[str]
+    footer: frozenset[str]
+    reasoning_open: frozenset[str]
+    reasoning_close: frozenset[str] = frozenset()
+
+
+# id(tokenizer) -> (tokenizer, markers); markers is None when the template could not be read. The
+# tokenizer is kept so its id cannot be reused by another one while the entry stands.
+_TURN_MARKERS: dict[int, tuple[Any, TurnMarkers | None]] = {}
+_MARKER_PROBE_ANSWER = "The answer is 4."
+_MARKER_PROBE_REASONING = "Two plus two is four."
+
+
+def learn_turn_markers(tokenizer: Any) -> TurnMarkers | None:
+    """Read ``tokenizer``'s turn markers off its own chat template, once per tokenizer.
+
+    Renders a short user / assistant exchange through :meth:`Tokenize.message_spans`, which
+    already splits each message into header / content / footer by diffing the template, and keeps
+    the added (special) tokens of each wrapper. Rendering the assistant turn again with
+    ``reasoning_content`` finds the markers a template puts around reasoning, if it writes any.
+    Reasoning tags (``<think>``) and harmony markers are left to their own handling, so neither
+    changes here. Returns ``None`` when there is no Jinja template to render (a code formatter, or
+    none at all), and generated tokens then fall back to ``TURN_END_TOKENS``.
+    """
+    key = id(tokenizer)
+    cached = _TURN_MARKERS.get(key)
+    if cached is not None and cached[0] is tokenizer:
+        return cached[1]
+    markers: TurnMarkers | None = None
+    try:
+        markers = _learn_turn_markers(tokenizer)
+    except Exception:  # noqa: BLE001 - a template that will not render teaches nothing
+        markers = None
+    _TURN_MARKERS[key] = (tokenizer, markers)
+    return markers
+
+
+def _learn_turn_markers(tokenizer: Any) -> TurnMarkers | None:
+    if not getattr(tokenizer, "chat_template", None):
+        return None
+    added = added_vocab(tokenizer)
+    if is_harmony(added):
+        return None
+    tags = detect_reasoning_tags(added)
+    left_alone = {tags.open, tags.close} if tags is not None else set()
+    pad = getattr(tokenizer, "pad_token", None)
+    try:
+        tok = Tokenize(tokenizer)
+    finally:
+        if pad is None and getattr(tokenizer, "pad_token", None) is not None:
+            tokenizer.pad_token = None  # Tokenize sets one; this probe must not change the tokenizer
+    user = {"role": "user", "content": "What is 2+2?"}
+
+    def wrappers(assistant: dict[str, str]) -> tuple[list[str], list[str]]:
+        """The special tokens of each message's header and footer, in order."""
+        spans = tok.message_spans([user, assistant], add_generation_prompt=False)
+        header: list[str] = []
+        footer: list[str] = []
+        for sp in spans:
+            # A system turn the template injects by itself (Inkling's effort line) is one block
+            # with no content split, so it says nothing about where a message's wrapper is.
+            if sp.message_index is None:
+                continue
+            t = sp.token_str.strip()
+            if t not in added or t in left_alone:
+                continue
+            if sp.section == "header":
+                header.append(t)
+            elif sp.section == "footer":
+                footer.append(t)
+        return header, footer
+
+    plain_header, plain_footer = wrappers({"role": "assistant", "content": _MARKER_PROBE_ANSWER})
+    header, footer = set(plain_header), set(plain_footer)
+    eos = getattr(tokenizer, "eos_token", None)
+    if isinstance(eos, str) and eos in added and eos not in left_alone:
+        footer.add(eos)
+    header -= footer
+    if not header and not footer:
+        return None
+    reasoning_open, reasoning_close = _reasoning_markers(tok, user, added, left_alone, header | footer)
+    return TurnMarkers(frozenset(header), frozenset(footer), reasoning_open, reasoning_close)
+
+
+def _reasoning_markers(
+    tok: Tokenize, user: dict[str, str], added: set[str], left_alone: set[str], known: set[str]
+) -> tuple[frozenset[str], frozenset[str]]:
+    """The special tokens a template writes before and after an assistant's reasoning text.
+
+    Only tokens the plain wrapper does not already use count, so a template that ignores
+    ``reasoning_content`` (or renders it with the same tokens) teaches nothing.
+    """
+    assistant = {"role": "assistant", "content": _MARKER_PROBE_ANSWER, "reasoning_content": _MARKER_PROBE_REASONING}
+    try:
+        spans = tok.message_spans([user, assistant], add_generation_prompt=False)
+    except Exception:  # noqa: BLE001 - a template may refuse the extra field
+        return frozenset(), frozenset()
+    mine = [sp for sp in spans if sp.message_index == 1]
+    text = "".join(sp.token_str for sp in mine)
+    at = text.find(_MARKER_PROBE_REASONING)
+    if at < 0:
+        return frozenset(), frozenset()
+    end = at + len(_MARKER_PROBE_REASONING)
+    opens: set[str] = set()
+    closes: set[str] = set()
+    pos = 0
+    for sp in mine:
+        start, pos = pos, pos + len(sp.token_str)
+        t = sp.token_str.strip()
+        if t not in added or t in left_alone or t in known:
+            continue
+        if pos <= at:
+            opens.add(t)
+        elif start >= end:
+            closes.add(t)
+    return frozenset(opens), frozenset(closes - opens)
+
+
 class GeneratedTurnSpans:
     """Assigns ``role`` / ``channel`` / ``section`` to generated (assistant) tokens, incrementally.
 
@@ -662,6 +792,13 @@ class GeneratedTurnSpans:
       channel-driven path it uses for harmony.
     - **Plain (ChatML / Gemma / Llama):** the whole generation is one ``content`` run, optionally
       closed by a turn-end token (rendered ``footer``).
+    - **Message parts (Inkling):** each part of the reply is its own wrapped message, as in
+      ``<|message_model|><|content_thinking|>...<|end_message|><|message_model|><|content_text|>...``;
+      the wrappers are ``header`` / ``footer`` and a reasoning part gets the reasoning channel.
+
+    Outside harmony, the header / footer tokens are the ones the model's own template wraps
+    messages in (:func:`learn_turn_markers`), with ``TURN_END_TOKENS`` as the fallback for a
+    template that cannot be read.
 
     Which style applies is detected from the tokenizer's added-token vocab, so this stays
     family-agnostic; the marker tables live in ``chat_conventions``.
@@ -695,6 +832,11 @@ class GeneratedTurnSpans:
         # Reasoning-tag state.
         self._in_reasoning = in_reasoning
         self._reasoning_done = False
+        # The template's own wrappers (None for harmony, or a template that cannot be read).
+        self.markers: TurnMarkers | None = None if self.harmony else learn_turn_markers(tokenizer)
+        # Message-part reasoning state (a ``reasoning_open`` part, closed by its footer).
+        self._in_part_reasoning = False
+        self._part_reasoning_done = False
 
     @classmethod
     def for_prompt(
@@ -711,6 +853,15 @@ class GeneratedTurnSpans:
         turn must not leak state into this generation.
         """
         tracker = cls(tokenizer, message_index=message_index)
+        markers = tracker.markers
+        if markers is not None and markers.reasoning_open:
+            for token_str in reversed(prompt_token_strs):
+                stripped = token_str.strip()
+                if stripped in markers.footer:
+                    break
+                if stripped in markers.reasoning_open:
+                    tracker._in_part_reasoning = True
+                    break
         tags = tracker.reasoning
         if tags is not None:
             for token_str in reversed(prompt_token_strs):
@@ -762,7 +913,7 @@ class GeneratedTurnSpans:
                 channel = self._channel
                 section = "content"
         elif self.reasoning is None:
-            section = "footer" if token_str.strip() in TURN_END_TOKENS else "content"
+            channel, section = self._plain(token_str.strip())
         else:
             tags = self.reasoning
             t = token_str.strip()
@@ -782,7 +933,7 @@ class GeneratedTurnSpans:
                     # No reasoning seen yet: leave unchannelled so a model that simply doesn't
                     # think (or has thinking disabled) is rendered as plain content.
                     channel = None
-                section = "footer" if t in TURN_END_TOKENS else "content"
+                section = self._wrapper_section(t)
 
         return TokenSpan(
             position=position,
@@ -793,3 +944,35 @@ class GeneratedTurnSpans:
             channel=channel,
             section=section,
         )
+
+    def _wrapper_section(self, t: str) -> str:
+        """``footer`` / ``header`` for a template wrapper token, else ``content``."""
+        m = self.markers
+        if t in TURN_END_TOKENS or (m is not None and t in m.footer):
+            return "footer"
+        if m is not None and t in m.reasoning_close:
+            return "footer"
+        if m is not None and (t in m.header or t in m.reasoning_open):
+            return "header"
+        return "content"
+
+    def _plain(self, t: str) -> tuple[str | None, str]:
+        """``(channel, section)`` for a model with no reasoning tags."""
+        section = self._wrapper_section(t)
+        m = self.markers
+        if m is None or not m.reasoning_open:
+            return None, section
+        if t in m.reasoning_close:
+            self._in_part_reasoning = False
+            self._part_reasoning_done = True
+            return ReasoningTags.reasoning_channel, "footer"
+        reasoning, answer = ReasoningTags.reasoning_channel, ReasoningTags.answer_channel
+        if t in m.reasoning_open:
+            self._in_part_reasoning = True
+            return reasoning, "header"
+        if self._in_part_reasoning:
+            if section == "footer":
+                self._in_part_reasoning = False
+                self._part_reasoning_done = True
+            return reasoning, section
+        return (answer if self._part_reasoning_done else None), section

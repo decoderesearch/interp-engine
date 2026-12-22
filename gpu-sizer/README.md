@@ -160,7 +160,7 @@ In rough order of how often each is the cause:
 2. **`max_model_len`.** The KV floor is linear in it. Halve it.
    Or halve the cache instead with `kv_cache_dtype="fp8"`, which changes nothing else.
 3. **The weights themselves.** `quantization="fp8"` halves every linear layer of a bf16 checkpoint
-   on load, on any vLLM backend and with no calibration; `bnb-4bit` quarters them on either backend.
+   on load, on any vLLM backend and with no calibration; `bnb-4bit` quarters them on eager.
    Or size a repo that already ships quantized, which the page lists under the base model.
 4. **Prompt length on eager.** The logits and the attention matrix grow with the prompt, not the model,
    and the attention term is quadratic. `attn_implementation="sdpa"` removes it.

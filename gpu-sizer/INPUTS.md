@@ -145,8 +145,8 @@ A quantized model reaches a card in one of two ways, and they are different inpu
 | `quantization` | bytes per linear weight | backends | what it is |
 | --- | --- | --- | --- |
 | `fp8` | 1 | vLLM | dynamic per-channel FP8. Hardware speed needs compute >= 8.9; below that vLLM runs it weight-only through Marlin, same memory, slower. |
-| `bnb-4bit` | 0.5625 | vLLM, eager | NF4 through bitsandbytes. The extra 0.0625 is one fp32 absmax per 64-weight block. |
-| `bnb-8bit` | 1 | eager | LLM.int8 through bitsandbytes; the one 8-bit scheme with a backward pass. vLLM's in-flight bitsandbytes is 4-bit only. |
+| `bnb-4bit` | 0.5625 | eager | NF4 through bitsandbytes (vLLM 0.35 has none). The extra 0.0625 is one fp32 absmax per 64-weight block. |
+| `bnb-8bit` | 1 | eager | LLM.int8 through bitsandbytes; the one 8-bit scheme with a backward pass. vLLM 0.35 has no bitsandbytes. |
 
 **The embeddings stay wide.** Neither quantizer touches the embedding or the unembed, so "half of
 bf16" is not the arithmetic: on Llama-3.3-70B the pair is 2 x 1.05B parameters, 3.9 GiB and 6% of
@@ -430,7 +430,7 @@ without the speed, and `fit.py` says so.
 | --- | --- | --- | --- |
 | `gpu_memory_utilization` | ↑ = bigger cache, thinner margin | vLLM backends | dies during warmup, after the cache looked fine |
 | `dtype` | ↑ width = ↑ weights | all | 2x on eager's fp32 default; 3.2x on a dequantized MXFP4 |
-| `quantization` | narrows the linear layers on load; embeddings stay wide | `fp8`: vLLM; `bnb-4bit`: both; `bnb-8bit`: eager | refused where the backend cannot apply it; a no-op on a repo that already ships narrower |
+| `quantization` | narrows the linear layers on load; embeddings stay wide | `fp8`: vLLM; `bnb-4bit`, `bnb-8bit`: eager | refused where the backend cannot apply it; a no-op on a repo that already ships narrower |
 | `kv_cache_dtype` | ↑ width = ↑ cache | vLLM backends | fewer concurrent sequences |
 | `backend` | `vllm` < `vllm-static` | — | graph pool plus tap buffers appear |
 | `max_model_len` | ↑ = ↑ KV floor, linearly | vLLM backends | refuses at startup; must exceed your longest prompt |

@@ -23,6 +23,7 @@ import importlib.util
 import logging
 import os
 import tempfile
+import time
 import warnings
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from typing import Any, TypeVar
@@ -41,6 +42,7 @@ from interp_engine.api import (
     LensStep,
     ProjectedGeneration,
     ProjectionStep,
+    TopProjection,
 )
 from interp_engine.autograd_support import GradSupport, vllm_grad_support
 from interp_engine.describe import describe_model
@@ -48,9 +50,12 @@ from interp_engine.directions import (
     StepPairer,
     apply_set,
     check_directions,
+    check_top_n,
     project_by_capture,
     project_generation_by_capture,
+    project_top_by_capture,
     to_wire,
+    top_of,
 )
 from interp_engine.dispatch import refuse
 from interp_engine.loop import LoopPlan, loop_plan, visit_index
@@ -80,7 +85,9 @@ from interp_engine.stream_head import StreamHead, no_stream_head_error
 from interp_engine.vllm_capture import (
     _GLOBAL_POINTS,
     DEFAULT_HS_STORAGE_PATH,
+    EXPERT_PRE_ACTIVATION_POINTS,
     HOOK_CAPTURE_POINTS,
+    ROUTING_DECISION_POINTS,
     STEERABLE_POINTS,
     attn_payload_key,
     attn_probs_from_scores,
@@ -91,8 +98,11 @@ from interp_engine.vllm_capture import (
     read_resid_post_from_output,
     recompute_attn_scores,
 )
+from interp_engine.vllm_capture.moe_experts import EXPERT_POINTS
 from interp_engine.vllm_capture.static import (
     DECODE_ONLY_GRAPHS,
+    EXPERT_PREFILL_ONLY,
+    EXPERT_STATIC_POINTS,
     STATIC_ENV,
     STATIC_SKIP_ABSENT_ENV,
     STATIC_WRITE_OPS,
@@ -358,10 +368,9 @@ def read_attn_dims(hf_model_id: str, trust_remote_code: bool = True) -> dict[str
     attention endpoint refuses on a non-empty list rather than serving a plausible-looking
     pattern that is not the model's.
     """
-    from transformers import AutoConfig
-
     from interp_engine.attn_config import unsupported_attn_config
     from interp_engine.facts import resolve_facts, text_config
+    from interp_engine.hf_config import AutoConfig
 
     cfg = AutoConfig.from_pretrained(hf_model_id, trust_remote_code=trust_remote_code)
     model_facts = resolve_facts(cfg)
@@ -421,9 +430,8 @@ def read_residual_facts(hf_model_id: str, trust_remote_code: bool = True) -> dic
     attention payload that crosses to the workers -- these never leave the client process. The
     config read is the same one, and ``transformers`` caches it, so calling both costs one.
     """
-    from transformers import AutoConfig
-
     from interp_engine.facts import resolve_facts
+    from interp_engine.hf_config import AutoConfig
 
     cfg = AutoConfig.from_pretrained(hf_model_id, trust_remote_code=trust_remote_code)
     model_facts = resolve_facts(cfg)
@@ -911,7 +919,7 @@ def _validate_hook_points(
 def _why_not_steerable(name: str) -> str:
     """The reason a point is outside :data:`STEERABLE_POINTS`, in the caller's terms.
 
-    Three different kinds of "no", and which one applies decides what the caller does next: give up on
+    Four different kinds of "no", and which one applies decides what the caller does next: give up on
     the idea, wait for a wire change, or switch backend. The coefficient wording is
     :func:`~interp_engine.points.steer_refusal_reason`'s, shared with the worker's own refusal so the
     two cannot say different things about the same point.
@@ -926,19 +934,71 @@ def _why_not_steerable(name: str) -> str:
             "the tensor forbids it -- capture reaches it by walking the trunk -- so this is a "
             "transport gap rather than a semantic one."
         )
-    if name in HOOK_CAPTURE_POINTS:  # pragma: no cover - the two exclusions above are exhaustive today
+    if name in ROUTING_DECISION_POINTS:
+        return (
+            f"{name} is the router's decision, which the fused MoE kernel takes after any hook could "
+            "change it, so there is nothing to write. Steer one expert's neurons instead: "
+            "expert_act, via interp_engine.expert_neurons.expert_neuron_steering."
+        )
+    if name in EXPERT_PRE_ACTIVATION_POINTS:
+        return (
+            f"{name} is capture-only: it is half of the experts' first GEMM, before the activation, and a "
+            "steer of one expert's neurons is a steer of expert_act, via "
+            "interp_engine.expert_neurons.expert_neuron_steering."
+        )
+    if name in HOOK_CAPTURE_POINTS:  # pragma: no cover - the exclusions above are exhaustive today
         return f"it is captured but not written, and no reason is recorded:\n{refusal_reasons([name])}"
     return f"this backend does not capture it either, so there is nothing to write:\n{refusal_reasons([name])}"
 
 
 def _read_loop_plan(hf_model_id: str, trust_remote_code: bool, n_blocks: int) -> LoopPlan | None:
-    from transformers import AutoConfig
+    from interp_engine.hf_config import AutoConfig
 
     try:
         cfg = AutoConfig.from_pretrained(hf_model_id, trust_remote_code=trust_remote_code)
     except Exception:  # noqa: BLE001 - an unreadable config was already reported by the caller's own read
         return None
     return loop_plan(cfg, n_blocks=n_blocks)
+
+
+#: ``INTERP_ENGINE_PREFILL_WARMUP``: ``1`` runs the prefill-shape sweep at warmup on every model,
+#: ``0`` on none. Unset, it runs on a looped trunk (Inkling 2), whose kernels are the ones measured to
+#: compile per shape with no vLLM warmup of their own.
+PREFILL_WARMUP_ENV = "INTERP_ENGINE_PREFILL_WARMUP"
+
+
+def prefill_warmup_lengths(
+    *, looped: bool, max_batched: int, max_model_len: int, graph_sizes: Sequence[int]
+) -> list[int]:
+    """Prompt lengths that reach every prefill shape bucket: each power of two from 16, and one past it.
+
+    Triton specializes a kernel on whether an integer argument is a multiple of 16, and these kernels
+    pick their block sizes by power-of-two bucket of the row count. ``2**k`` is a multiple of 16 in
+    bucket ``2**k``, and ``2**k + 1`` is not, in bucket ``2**(k+1)``, so the two together reach both
+    variants of every bucket. Also one past the largest CUDA-graph size, the first eagerly run batch,
+    and the batch limit itself. Empty when off.
+
+    What this cannot cover, on Inkling 2: past the CUDA-graph sizes (512 here) its MoE GEMMs
+    (``_expert_gemm``, ``_mxfp8_gemm``) take the tile count as a ``tl.constexpr`` (``MAX_CTAS``, from
+    ``8 * tokens`` routed rows), which moves every 16 tokens. Each new prompt length there compiles
+    once, ~3 s on an RTX PRO 6000, and a sweep of every length would take most of an hour. That is a
+    vLLM kernel change (pass it as a runtime argument), or a Triton cache that outlives the pod.
+
+    Capped at the batch limit and one short of the context: each warmup generates one token, and vLLM
+    refuses a prompt that leaves no room for it (a 4096-token prompt at ``max_model_len`` 4096).
+    """
+    flag = os.environ.get(PREFILL_WARMUP_ENV, "").strip()
+    if flag == "0" or (flag != "1" and not looped):
+        return []
+    limits = [n for n in (max_batched, max_model_len - 1 if max_model_len > 0 else 0) if n > 0]
+    cap = min(limits) if limits else 0
+    if cap <= 1:
+        return []
+    lengths = {n for k in range(4, 15) for n in (2**k, 2**k + 1) if n <= cap}
+    if graph_sizes:
+        lengths.add(min(max(int(g) for g in graph_sizes) + 1, cap))
+    lengths.add(cap)
+    return sorted(lengths)
 
 
 def _looped_steer_specs(specs: list[dict], loop: LoopPlan | None) -> list[dict]:
@@ -969,6 +1029,11 @@ def _looped_steer_specs(specs: list[dict], loop: LoopPlan | None) -> list[dict]:
                 spec = {**spec, "point": "resid_post", "layer": int(layer) - 1}
         out.append(spec)
     return out
+
+
+def _spec_addresses(specs: Sequence[dict]) -> list[str]:
+    """``point.layer`` of each worker steering spec that names a layer."""
+    return [f"{s['point']}.{s['layer']}" for s in specs if s.get("point") and s.get("layer") is not None]
 
 
 def _validate_steer_points(specs: Sequence[dict], basis: ResidualBasis | None = None) -> None:
@@ -1037,7 +1102,7 @@ def _build_extract_engine_kwargs(
     is the HF config / embedding-table size (may exceed ``tokenizer.vocab_size`` when
     the table is padded, e.g. Llama-3 ``128256`` vs ``128000``).
     """
-    from transformers import AutoConfig
+    from interp_engine.hf_config import AutoConfig
 
     cfg = AutoConfig.from_pretrained(hf_model_id, trust_remote_code=trust_remote_code)
     text_cfg = getattr(cfg, "text_config", None) or cfg
@@ -1223,6 +1288,7 @@ class VLLMModel:
             n_streams=int(facts["n_residual_streams"] or 1),
             static_writes=static_writes,
             enforce_eager=enforce_eager,
+            looped=self.loop is not None,
         )
         self._apply_static_state(reads, writes, graph, n_streams=int(facts["n_residual_streams"] or 1))
         # Sync tokenizer attribute (matches VLLMSteerModel.tokenizer; endpoints use it
@@ -1309,6 +1375,7 @@ class VLLMModel:
         if reads or writes:
             self._refuse_static_where_vllm_reads_wrong()
             self._pin_decode_only_graphs_on_hybrid_trunk()
+            self._pin_piecewise_graphs_for_expert_points(reads, writes)
         # Reads only. A write allocates a `[1, width]` delta (see `static._alloc_site`), so it does
         # not scale with `max_num_batched_tokens` and has no business in a budget whose whole job is
         # to decide how large that may be. Counting writes here kept stepping the batch down for
@@ -1321,7 +1388,7 @@ class VLLMModel:
         hf_id = getattr(self, "hf_model_id", None)
         if hf_id:
             try:
-                from transformers import AutoConfig
+                from interp_engine.hf_config import AutoConfig
 
                 cfg = AutoConfig.from_pretrained(hf_id, trust_remote_code=getattr(self, "_trust_remote_code", True))
             except Exception:
@@ -1387,17 +1454,83 @@ class VLLMModel:
         if reason:
             raise ValueError(reason)
 
+    def _pin_piecewise_graphs_for_expert_points(self, reads: Sequence[Address], writes: Sequence[Address]) -> None:
+        """Capture piecewise graphs when a static read or write is an MoE expert point.
+
+        A static ``expert_act`` write is the same kind of eager break as a read (a correction added to
+        the block's output, ``static._ExpertWriteSite``), so it needs the same graphs. Under decode-only
+        graphs a decode step would replay the block without it and generate unsteered, so it is refused.
+        """
+        expert_writes = sorted({str(a) for a in writes if a.name in EXPERT_STATIC_POINTS})
+        if expert_writes:
+            compilation = self._engine_kwargs.get("compilation_config")
+            pinned = compilation.get("cudagraph_mode") if isinstance(compilation, dict) else None
+            if pinned == DECODE_ONLY_GRAPHS:
+                raise ValueError(
+                    f"static writes {', '.join(expert_writes)} need an eager break at the MoE block on every "
+                    f"step, and this engine captures decode steps as FULL graphs (cudagraph_mode={pinned}), "
+                    "which have none. Steer expert_act on backend='vllm' instead."
+                )
+        self._pin_piecewise_graphs_for_expert_reads([*reads, *(a for a in writes if a.name in EXPERT_STATIC_POINTS)])
+
+    def _pin_piecewise_graphs_for_expert_reads(self, reads: Sequence[Address]) -> None:
+        """Capture piecewise graphs when a static read is an MoE expert point.
+
+        An expert read is an eager break at the MoE block (``static._install_expert_static``): a
+        rebuild whose shapes follow the routing, which only a breakable piecewise graph can step out
+        of. A FULL graph records the whole forward with no way out, so decode would either crash at
+        capture or replay a stale buffer. ``PIECEWISE`` keeps every other op of every step in graphs.
+        """
+        expert = sorted({a.name for a in reads if a.name in EXPERT_STATIC_POINTS})
+        if not expert:
+            return
+        compilation = self._engine_kwargs.get("compilation_config")
+        if compilation is None:
+            compilation = {}
+            self._engine_kwargs["compilation_config"] = compilation
+        pinned = compilation.get("cudagraph_mode") if isinstance(compilation, dict) else None
+        if pinned == DECODE_ONLY_GRAPHS:
+            # Prefill runs eagerly under decode-only graphs (pinned for this trunk, or by the caller),
+            # so the rebuild runs there as it does on the hooked engine. A decode step replays a FULL
+            # graph without it, and the worker refuses its rows (`static.EXPERT_PREFILL_ONLY`) rather
+            # than return the prefill's.
+            logger.info("static: expert reads %s are prefill-only on this decode-only trunk", expert)
+            return
+        if pinned and str(pinned).upper() not in ("PIECEWISE", "NONE"):
+            raise ValueError(
+                f"static reads of {', '.join(expert)} need cudagraph_mode=PIECEWISE (an eager break at "
+                f"the MoE block), and this engine has cudagraph_mode={pinned}"
+                + (" for its recurrent trunk" if pinned == DECODE_ONLY_GRAPHS else "")
+                + ". Capture them on backend='vllm' instead."
+            )
+        if not isinstance(compilation, dict):
+            raise ValueError(
+                f"static reads of {', '.join(expert)} need cudagraph_mode=PIECEWISE, and compilation_config "
+                f"is a {type(compilation).__name__}; pass it as a dict"
+            )
+        if not pinned:
+            compilation["cudagraph_mode"] = "PIECEWISE"
+            logger.info("static: pinning cudagraph_mode=PIECEWISE for the expert reads %s", expert)
+
     def _pin_decode_only_graphs_on_hybrid_trunk(self) -> None:
-        """Capture graphs for decode only when the trunk is linear attention.
+        """Capture graphs for decode only on a trunk with an unmeasured recurrent or unknown block kind.
 
         See :func:`~interp_engine.vllm_capture.static.decode_only_graphs_reason` for the measurements;
-        the short version is that a static set turns torch.compile off, and vLLM gets a
-        GatedDeltaNet prefill wrong in that configuration -- wrong *served output*, not just wrong
-        taps. An explicit ``cudagraph_mode`` from the caller wins, because someone pinning it is
-        either reproducing this or has a newer vLLM where it is fixed.
+        the short version is that a static set turns torch.compile off, and a recurrent op vLLM gives
+        no eager break replays its capture-time state -- before vLLM 0.35 that made a GatedDeltaNet
+        prefill a whole wrong forward, wrong *served output*, not just wrong taps. GatedDeltaNet is
+        measured correct on 0.35 and no longer pinned. An explicit ``cudagraph_mode`` from the caller
+        wins, because someone pinning it is either reproducing this or has measured the kind.
         """
         dims = getattr(self, "_attn_dims", None)
-        reason = decode_only_graphs_reason((dims or {}).get("layer_types"), self.num_hidden_layers)
+        # The architecture keeps Mamba v1 pinned, whose blocks transformers names like the measured kinds.
+        model_id = getattr(self, "hf_model_id", None)
+        architecture = (
+            read_residual_facts(model_id, getattr(self, "_trust_remote_code", True))["architecture"]
+            if model_id
+            else None
+        )
+        reason = decode_only_graphs_reason((dims or {}).get("layer_types"), self.num_hidden_layers, architecture)
         if reason is None:
             return
         compilation = self._engine_kwargs.get("compilation_config")
@@ -1441,6 +1574,7 @@ class VLLMModel:
             n_layers=self.n_layers,
             n_streams=int(facts["n_residual_streams"] or 1),
             static_writes=static_writes,
+            looped=getattr(self, "loop", None) is not None,
         )
         if not graph:
             raise ValueError("configure_static needs a static set (a list, 'auto', or static_writes)")
@@ -1548,8 +1682,57 @@ class VLLMModel:
                 "vLLM warmup generation failed; its kernels will compile on the first request instead",
                 exc_info=True,
             )
+        await self._warmup_prefill_shapes(engine, token_ids)
         await self._self_test_static(token_ids)
         await self._probe_resolvable()
+
+    async def _warmup_prefill_shapes(self, engine: Any, token_ids: Sequence[int]) -> None:
+        """Run one prefill at each length in :func:`prefill_warmup_lengths`, when that is on.
+
+        Some model kernels compile per shape bucket the first time a prefill of that size arrives.
+        Inkling 2's Triton kernels (``_rel_attention_kernel``, ``_sconv_kernel``, ``_expert_gemm``,
+        ``_attn_res_kernel``, ``_mxfp8_gemm`` and others) do, and vLLM ships no warmup for them: on an
+        RTX PRO 6000 a fresh pod paid 0.3-4 s on the first prompt in each bucket up to 513 tokens. A
+        sweep at startup moves that to boot. Longer prompts still compile per length; see
+        :func:`prefill_warmup_lengths`.
+        """
+        from vllm import SamplingParams  # pyright: ignore[reportMissingImports]
+
+        config = getattr(engine, "vllm_config", None)
+        lengths = prefill_warmup_lengths(
+            looped=getattr(self, "loop", None) is not None,
+            max_batched=int(getattr(getattr(config, "scheduler_config", None), "max_num_batched_tokens", 0) or 0),
+            max_model_len=int(getattr(getattr(config, "model_config", None), "max_model_len", 0) or 0),
+            graph_sizes=list(
+                getattr(getattr(config, "compilation_config", None), "cudagraph_capture_sizes", None) or []
+            ),
+        )
+        if not lengths:
+            return
+        seed = [int(t) for t in token_ids] or [0]
+        # A static capture runs the trunk through its eager breaks, and Inkling's kernels compile again
+        # for that call pattern: a plain generate leaves them cold (measured: 3-4 s at 513 tokens after
+        # a generate-only sweep). So where a static read exists, each length is also captured once, at
+        # one residual-width read -- not an expert point, whose dense rows would be huge at 8192.
+        reads = [a for a in self.static_points if a.name not in ("expert_act", "expert_gate", "expert_up")]
+        started = time.perf_counter()
+        try:
+            for n in lengths:
+                prompt = (seed * (n // len(seed) + 1))[:n]
+                sp = SamplingParams(max_tokens=1, temperature=0.0)
+                async for _ in engine.generate({"prompt_token_ids": prompt}, sp, self._new_request_id("np-warmup")):
+                    pass
+                if reads:
+                    await self.capture(prompt, reads[:1])
+        except Exception:
+            logger.warning("vLLM prefill warmup failed; later prefill shapes will compile on first use", exc_info=True)
+            return
+        logger.info(
+            "prefill warmup: %d lengths up to %d tokens in %.1fs",
+            len(lengths),
+            lengths[-1],
+            time.perf_counter() - started,
+        )
 
     async def _probe_resolvable(self) -> None:
         """Ask the worker which points this checkpoint actually carries, and cache the answer.
@@ -1838,6 +2021,17 @@ class VLLMModel:
             f"vLLM's native extraction rather than hooks."
         )
 
+    def _refuse_unservable_experts(self, pts: Iterable[str], what: str) -> None:
+        """An MoE expert point the warmup probe found this checkpoint cannot serve, refused with the
+        worker's reason here rather than from inside a worker call (where it reaches the caller wrapped
+        in a generic RPC failure)."""
+        resolvable = getattr(self, "_resolvable", {})
+        for p in pts:
+            address = to_address(p)
+            key = format_address(address)
+            if address.name in EXPERT_POINTS and (why := resolvable.get(key)):
+                raise ValueError(f"{what}: {key} cannot be served on this model. {why}")
+
     def _require_capture_points(self, pts: Sequence[str], what: str) -> None:
         """Allow capture when hooks run, or when every requested point is declared.
 
@@ -1877,6 +2071,7 @@ class VLLMModel:
                     f"{what}: no loop message at {', '.join(unsent)}. A message exists only on loop passes after "
                     f"the first (visits {loop.visit(loop.core_start, 1)}-{loop.n_visits - (loop.n_blocks - loop.core_end) - 1})."
                 )
+        self._refuse_unservable_experts(pts, what)
         if self.hooks_available:
             return
         reads = getattr(self, "_static_reads", frozenset())
@@ -1932,6 +2127,21 @@ class VLLMModel:
     def _use_static_capture(self) -> bool:
         return self.graph_replay and bool(getattr(self, "_static_reads", ()))
 
+    def _refuse_expert_reads_past_the_prompt(self, pts: Sequence[str], what: str) -> None:
+        """Refuse expert points in a generation on a static engine whose graphs are decode-only.
+
+        There the rebuild runs only in the eager prefill: a decode step replays a FULL graph without
+        it. The worker would refuse those rows too (`static.EXPERT_PREFILL_ONLY`); asking here keeps
+        the refusal a ValueError before anything runs, rather than an RPC failure after the prompt.
+        """
+        if not self._use_static_capture():
+            return
+        compilation = self._engine_kwargs.get("compilation_config")
+        mode = compilation.get("cudagraph_mode") if isinstance(compilation, dict) else None
+        expert = sorted({str(to_address(p)) for p in pts if to_address(p).name in EXPERT_STATIC_POINTS})
+        if expert and mode == DECODE_ONLY_GRAPHS:
+            raise ValueError(f"{what}: {', '.join(expert)}: {EXPERT_PREFILL_ONLY}")
+
     def _use_static_writes(self) -> bool:
         return self.graph_replay and bool(getattr(self, "_static_writes", ()))
 
@@ -1970,6 +2180,7 @@ class VLLMModel:
 
         specs = steering_spec_to_worker_specs(steering_spec)
         _validate_steer_points(specs, self._basis_if_loaded())
+        self._refuse_unservable_experts(_spec_addresses(specs), "Steering")
         return _looped_steer_specs(specs, getattr(self, "loop", None))
 
     async def _register_static_write(
@@ -2185,6 +2396,7 @@ class VLLMModel:
             assert capture_points is not None
             pts = _validate_hook_points(capture_points, self._basis_if_loaded(), self.served_points)
             self._require_capture_points(pts, "Capture during generation")
+            self._refuse_expert_reads_past_the_prompt(pts, "Capture during generation")
         static_cap = capturing and self._use_static_capture()
         steering = None
         if steered:
@@ -2809,9 +3021,8 @@ class VLLMModel:
         ``steering_spec`` (a ``SteeringSpec`` or a list of them) is given, the SAME request also
         steers, so the captured activations are post-cap (persona assistant-axis).
 
-        With ``rows``, a static worker checks the full row count and then keeps only those
-        rows, so a short capture of a long prompt costs one row per point to send back. Hooked
-        workers send every row, and the rows are picked here.
+        With ``rows``, the worker (static or hooked) checks the full row count and then keeps only
+        those rows, so a short capture of a long prompt costs one row per point to send back.
 
         ``detach=False`` always raises here: the returned tensors are rebuilt from bytes on this
         side of the process boundary, so no graph reaches back into the worker's forward. They are
@@ -2832,14 +3043,12 @@ class VLLMModel:
         )
         out = decode_capture_payload(payload)
         _assert_points_captured(out, pts)
-        if picked is not None and static_cap:
+        if picked is not None:
             wrong = {str(pt): int(t.shape[0]) for pt, t in out.items() if int(t.shape[0]) != len(picked)}
             if wrong:
                 raise RuntimeError(f"vLLM capture returned {wrong} rows for {len(picked)} requested rows.")
         else:
             _assert_full_prompt_captured(out, n_prompt)
-            if picked is not None:
-                out = {pt: t[picked] for pt, t in out.items()}
         _assert_full_width_captured(out, self._hidden_size)
         return out
 
@@ -2857,13 +3066,44 @@ class VLLMModel:
         """
         if not self._projects_on_worker:
             return await project_by_capture(self, prompt_token_ids, directions, steering_spec)
+        return [values for values, _ in await self._project_on_worker(prompt_token_ids, directions, steering_spec)]
+
+    async def project_top(
+        self,
+        prompt_token_ids: Sequence[int],
+        directions: Sequence[DirectionSet],
+        *,
+        top_n: int = 32,
+        steering_spec: Any = None,
+    ) -> list[TopProjection]:
+        """Per set, each row's ``top_n`` largest values and their ids. The worker projects and selects,
+        so ``[n_prompt, top_n]`` values and ids cross instead of ``[n_prompt, k]`` values."""
+        top_n = check_top_n(top_n)
+        if not self._projects_on_worker:
+            return await project_top_by_capture(self, prompt_token_ids, directions, top_n, steering_spec)
+        out = []
+        for values, ids in await self._project_on_worker(prompt_token_ids, directions, steering_spec, top_n):
+            if ids is None:  # a worker older than project_top sent every value: select here instead
+                ids, values = top_of(values, top_n)
+            out.append(TopProjection(ids=ids, values=values))
+        return out
+
+    async def _project_on_worker(
+        self,
+        prompt_token_ids: Sequence[int],
+        directions: Sequence[DirectionSet],
+        steering_spec: Any,
+        top_n: int | None = None,
+    ) -> list[tuple[torch.Tensor, torch.Tensor | None]]:
+        """One forward with every set's point registered, as :meth:`capture` runs it, and one collect
+        that projects on the worker. Per set, its values and, with ``top_n``, their ids."""
         addresses = check_directions(directions)
         pts = _validate_hook_points(list(dict.fromkeys(addresses)), self._basis_if_loaded(), self.served_points)
         self._require_capture_points(pts, "Projection")
-        wire = [to_wire(s) for s in directions]
+        wire = [to_wire(s) if top_n is None else {**to_wire(s), "top_n": top_n} for s in directions]
         payload, _ = await self._captured_forward(prompt_token_ids, pts, steering_spec, None, sets=wire)
         n_prompt = len(prompt_token_ids)
-        out = []
+        out: list[tuple[torch.Tensor, torch.Tensor | None]] = []
         for i, address in enumerate(addresses):
             if str(i) not in payload:
                 raise RuntimeError(f"vLLM captured no rows at {address} for DirectionSet {i}.")
@@ -2872,7 +3112,8 @@ class VLLMModel:
                 raise RuntimeError(
                     f"vLLM projected {int(values.shape[0])} rows at {address} for a {n_prompt}-token prompt."
                 )
-            out.append(values)
+            ids = payload.get(f"{i}.ids")
+            out.append((values, None if ids is None else decode_tensor_payload(ids)))
         return out
 
     async def _captured_forward(
@@ -2918,7 +3159,10 @@ class VLLMModel:
             def collect() -> Awaitable[Any]:
                 if sets is not None:
                     return self.engine.collective_rpc("collect_projected", args=(rid, sets, static_cap))
-                return self.engine.collective_rpc("collect_static" if static_cap else "collect_request", args=(rid,))
+                if static_cap:
+                    return self.engine.collective_rpc("collect_static", args=(rid,))
+                pick = () if picked is None else (picked, n_prompt)
+                return self.engine.collective_rpc("collect_request", args=(rid, *pick))
 
             payloads = await _settle(collect, lambda: self._unregister_write(rid, registered))
         return (payloads[0] if isinstance(payloads, list | tuple) else payloads), static_cap
@@ -2955,6 +3199,7 @@ class VLLMModel:
 
         pts = _validate_hook_points(points, self._basis_if_loaded(), self.served_points)
         self._require_capture_points(pts, "Capture during generation")
+        self._refuse_expert_reads_past_the_prompt(pts, "Capture during generation")
         lora = self._lora_request(lora_path) if lora_path is not None else None
         await self._ensure_engine()
         steering = _legacy_lens_steering(
@@ -3021,6 +3266,7 @@ class VLLMModel:
 
         pts = _validate_hook_points(points, self._basis_if_loaded(), self.served_points)
         self._require_capture_points(pts, "Streaming capture during generation")
+        self._refuse_expert_reads_past_the_prompt(pts, "Streaming capture during generation")
         lora = self._lora_request(lora_path) if lora_path is not None else None
         await self._ensure_engine()
         steering = _legacy_lens_steering(
@@ -3313,6 +3559,9 @@ class VLLMModel:
         ) or steering_scope_for_call(self, steering_spec, what="a lens read-out")
         rid = self._new_request_id("np-lensread")
         static_cap = self._use_static_capture()
+        final_output = self._lens_reads_final_output(specs, point, final_stream_reduce, static_cap)
+        if final_output:
+            pts = [*pts, "final_norm"]
         registered = await self._register_write(rid, steering, prompt_token_ids, what="A lens intervention")
         if static_cap:
             await self.engine.collective_rpc("register_static_capture", args=(rid, pts))
@@ -3339,6 +3588,9 @@ class VLLMModel:
             # Only when set, so an older worker that would not apply it refuses an unknown key
             # nowhere and reads out as before; a request that needs it is gated above.
             readout_spec["final_stream_reduce"] = final_stream_reduce
+            readout_spec["final_layer"] = int(self.n_layers) - 1
+        if final_output:
+            readout_spec["final_output"] = True
             readout_spec["final_layer"] = int(self.n_layers) - 1
 
         captured_rows = 0
@@ -3583,6 +3835,23 @@ class VLLMModel:
         ):
             yield step
 
+    def _lens_reads_final_output(
+        self, specs: Sequence[dict], point: str, final_stream_reduce: str | None, static_cap: bool
+    ) -> bool:
+        """Whether a lens read-out takes its last layer from what the model decodes (``final_norm``).
+
+        On a looped trunk (Inkling 2) the last visit's ``resid_post`` is its running block partial,
+        and the model decodes the final norm of every block mixed with an output query instead: the
+        last-layer lens disagreed with the sampled token on ~4% of positions. A static engine serves
+        it only where ``final_norm`` was declared (``static_points="auto"`` does on a looped trunk).
+        """
+        if getattr(self, "loop", None) is None or point != "resid_post" or final_stream_reduce is not None:
+            return False
+        last = int(self.n_layers) - 1
+        if not any(last in {int(x) for x in s.get("layers", ())} for s in specs):
+            return False
+        return not static_cap or Address("final_norm") in self._static_reads
+
     async def stream_head(self) -> StreamHead | None:
         """The model's stream-collapse head, read off the worker once, or ``None`` when it has none.
 
@@ -3796,10 +4065,14 @@ class VLLMModel:
     async def set_steering(self, specs: list[dict]) -> None:
         """Install additive steering write-hooks on all workers (single-request use).
 
-        ``specs`` items: ``{"layer", "point" ("resid_post"|"resid_pre"|"z"), "vector"
-        (list[float]), "coeff"}``. Clear with :meth:`clear_steering`.
+        ``specs`` items: ``{"layer", "point" ("resid_post"|"resid_pre"|"z"|"expert_act"), "vector"
+        (list[float]), "coeff"}``; a second call replaces the first. Clear with :meth:`clear_steering`.
+        ``expert_act`` takes the specs a per-request steer of it does
+        (``steering_spec_to_worker_specs(expert_neuron_steering(...))``) and is refused where that is:
+        on ``vllm-static``, at the routing points, and on a block the rebuild cannot read.
         """
         _validate_steer_points(specs, self._basis_if_loaded())
+        self._refuse_unservable_experts(_spec_addresses(specs), "Steering")
         specs = _looped_steer_specs(list(specs), getattr(self, "loop", None))
         self._require_static_writes(specs, "Steering")
         await self._ensure_engine()

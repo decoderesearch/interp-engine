@@ -142,7 +142,13 @@ from interp_engine.vllm_capture._tree import _KWARG_INPUT_POINTS as _KWARG_INPUT
 from interp_engine.vllm_capture._tree import _LAYER_LIST_ATTRS as _LAYER_LIST_ATTRS
 from interp_engine.vllm_capture._tree import _OUTPUT_POINTS as _OUTPUT_POINTS
 from interp_engine.vllm_capture._tree import _TRUNK_CONTAINER_ATTRS as _TRUNK_CONTAINER_ATTRS
-from interp_engine.vllm_capture._tree import HOOK_CAPTURE_POINTS, MHC_KERNEL_POINTS, STEERABLE_POINTS
+from interp_engine.vllm_capture._tree import (
+    EXPERT_PRE_ACTIVATION_POINTS,
+    HOOK_CAPTURE_POINTS,
+    MHC_KERNEL_POINTS,
+    ROUTING_DECISION_POINTS,
+    STEERABLE_POINTS,
+)
 from interp_engine.vllm_capture._tree import _get_layers as _get_layers
 from interp_engine.vllm_capture._tree import _resolve_module as _resolve_module
 from interp_engine.vllm_capture.attn import (
@@ -181,6 +187,7 @@ from interp_engine.vllm_capture.lens import (
 )
 from interp_engine.vllm_capture.mhc import mhc_taps as mhc_taps
 from interp_engine.vllm_capture.mhc import stream_collapse
+from interp_engine.vllm_capture.moe_experts import worker_expert_shape
 from interp_engine.vllm_capture.native import (
     DEFAULT_HS_STORAGE_PATH,
     extract_hidden_states_engine_kwargs,
@@ -203,6 +210,7 @@ from interp_engine.vllm_capture.requests import (
     worker_drain_request,
     worker_register_attn,
     worker_register_capture,
+    worker_register_expert_selection,
     worker_register_steering,
     worker_unregister_steering,
 )
@@ -225,6 +233,8 @@ __all__ = [
     "DEFAULT_HS_STORAGE_PATH",
     "HOOK_CAPTURE_POINTS",
     "MHC_KERNEL_POINTS",
+    "EXPERT_PRE_ACTIVATION_POINTS",
+    "ROUTING_DECISION_POINTS",
     "STEERABLE_POINTS",
     "attn_payload_key",
     "attn_probs_from_scores",
@@ -271,6 +281,8 @@ __all__ = [
     "worker_register_static_capture",
     "worker_register_static_write",
     "worker_register_capture",
+    "worker_register_expert_selection",
+    "worker_expert_shape",
     "worker_register_steering",
     "worker_resolvable_attn",
     "worker_resolvable_points",

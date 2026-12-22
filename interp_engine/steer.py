@@ -40,6 +40,7 @@ from interp_engine.steer_specs import (
     SubspacePatchSpec,
     SwapSpec,
     steer_method,
+    steering_spec_to_worker_specs,
     steering_specs,
     subspace_patch_basis,
 )
@@ -491,6 +492,20 @@ def steer(
         return
 
     eager_specs = cast(list[SteerSpec], spec) if eager_list else steering_spec_to_eager_specs(cast(Steering, spec))
+    # `expert_act` has no tensor to add to: it is steered by a correction at the experts' output
+    # (`expert_neurons.eager_expert_write`), which takes the worker-form ops the vLLM path does.
+    expert_specs = [s for s in eager_specs if s.point == "expert_act"]
+    if expert_specs and eager_list:
+        raise ValueError(
+            "steering expert_act takes a SteeringSpec (expert_neuron_steering builds one), not a SteerSpec"
+        )
+    eager_specs = [s for s in eager_specs if s.point != "expert_act"]
+    expert_writes: dict[int, list[dict]] = {}
+    if expert_specs:
+        for one in steering_specs(cast(Steering, spec)):
+            if one.point == "expert_act":
+                for worker_spec in steering_spec_to_worker_specs(one):
+                    expert_writes.setdefault(int(worker_spec["layer"]), []).append(worker_spec)
     masked_positions = set(
         resolve_masked_positions(
             position_mask, prompt_token_ids=prompt_token_ids, tokenizer=getattr(model, "tokenizer", None)
@@ -588,6 +603,33 @@ def steer(
                 return _fn
 
             hm.write(modules[key], make_fn(group), point=key[1])
+
+        def make_keep():
+            """The position rules above, per row of a flattened ``[batch * seq]`` call."""
+            consumed = 0
+
+            def keep(n_rows: int, device: torch.device) -> torch.Tensor | None:
+                nonlocal consumed
+                declared = _FORWARD_START.get()
+                start = consumed if declared is None else declared
+                consumed = start + n_rows
+                local = [p - start for p in masked_positions if start <= p < start + n_rows]
+                if not generated and prompt_len is not None:
+                    local.extend(range(max(prompt_len - start, 0), n_rows))
+                if not local:
+                    return None
+                m = torch.ones(n_rows, device=device)
+                m[local] = 0.0
+                return m
+
+            return keep
+
+        from interp_engine.expert_neurons import eager_expert_write
+
+        for layer, worker_specs in expert_writes.items():
+            experts, pre, post = eager_expert_write(model, layer, worker_specs, make_keep())
+            hm._handles.append(experts.register_forward_pre_hook(pre, with_kwargs=True))
+            hm._handles.append(experts.register_forward_hook(post, with_kwargs=True))
         yield hm
 
 

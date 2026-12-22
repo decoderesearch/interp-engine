@@ -1,7 +1,7 @@
 # Supported points
 
-The 41 canonical points, and whether each backend can serve one. The eager backend captures every
-point below; the vLLM backend serves 35 of them, 2 of those by recompute rather than by a hook.
+The 44 canonical points, and whether each backend can serve one. The eager backend captures every
+point below; the vLLM backend serves 40 of them, 2 of those by recompute rather than by a hook.
 
 **Every point name below opens that point on the diagram** at [interp-engine.org](https://interp-engine.org),
 on an architecture that actually has it — a router on a sparse family, `attn_out_post` on a sandwich-norm
@@ -29,8 +29,11 @@ nnsight and nnterp.
 | [`mlp_pre_linear`][mlp_pre_linear]                    | `d_mlp`                 |  ✅   |  ❌  | as `mlp_pre`; gated MLPs only                                                                                                                                                                                                             |
 | [`mlp_act`][mlp_act]                                  | `d_mlp`                 |  ✅   |  ✅  | neuron-sharded; gathered across TP ranks at collect                                                                                                                                                                                       |
 | [`router_logits`][router_logits]                      | `n_experts`             |  ✅   |  ✅  | replicated gate, so it survives tensor parallelism                                                                                                                                                                                        |
-| [`expert_weights`][expert_weights]                    | `n_experts`             |  ✅   |  ❌  | unreachable — the top-k happens inside the FusedMoE kernel, which returns the combined output with the selection never materialized                                                                                                       |
-| [`expert_indices`][expert_indices]                    | `n_experts`             |  ✅   |  ❌  | as `expert_weights`                                                                                                                                                                                                                       |
+| [`expert_weights`][expert_weights]                    | `n_experts`             |  ✅   |  ✅  | the fused kernel never returns the top-k, so the worker reruns the block's router; any TP / EP size, and `vllm-static`; see [MoE expert neurons](USAGE.md#moe-expert-neurons) |
+| [`expert_indices`][expert_indices]                    | `n_experts`             |  ✅   |  ✅  | as `expert_weights`                                                                                                                                                                                                                       |
+| [`expert_act`][expert_act]                            | `top_k * d_expert`      |  ✅   |  ✅  | as `expert_weights`; each routing slot's expert's neurons, rebuilt at the MoE block from the checkpoint's weights (bf16, MXFP4, FP8, NVFP4 / MXFP8, GPTQ, AWQ, AutoRound, compressed-tensors, bitsandbytes, HQQ; other formats refused); steerable on eager and vLLM, not `vllm-static` |
+| [`expert_gate`][expert_gate]                          | `top_k * d_expert`      |  ✅   |  ✅  | as `expert_act`, from the same rebuild: each routing slot's expert's gate projection before the activation (no clamp or softcap), so the gate is open where it is `> 0`; capture-only |
+| [`expert_up`][expert_up]                              | `top_k * d_expert`      |  ✅   |  ✅  | as `expert_gate`, the up projection; capture-only |
 | [`mlp_out`][mlp_out]                                  | `d_model`               |  ✅   |  ✅  |                                                                                                                                                                                                                                           |
 | [`mlp_out_post`][mlp_out_post]                        | `d_model`               |  ✅   |  ✅  |                                                                                                                                                                                                                                           |
 | [`resid_post`][resid_post]                            | `d_model`               |  ✅   |  ✅  |                                                                                                                                                                                                                                           |
@@ -141,6 +144,9 @@ per-token sink. All four work per visit on both vLLM engines.
 [router_logits]: https://interp-engine.org/?arch=Qwen3MoeForCausalLM&point=router_logits.2
 [expert_weights]: https://interp-engine.org/?arch=Qwen3MoeForCausalLM&point=expert_weights.2
 [expert_indices]: https://interp-engine.org/?arch=Qwen3MoeForCausalLM&point=expert_indices.2
+[expert_act]: https://interp-engine.org/?arch=Qwen3MoeForCausalLM&point=expert_act.2
+[expert_gate]: https://interp-engine.org/?arch=Qwen3MoeForCausalLM&point=expert_gate.2
+[expert_up]: https://interp-engine.org/?arch=Qwen3MoeForCausalLM&point=expert_up.2
 [mlp_out]: https://interp-engine.org/?arch=Qwen3ForCausalLM&point=mlp_out.2
 [mlp_out_post]: https://interp-engine.org/?arch=Gemma3ForCausalLM&point=mlp_out_post.2
 [resid_post]: https://interp-engine.org/?arch=Qwen3ForCausalLM&point=resid_post.2

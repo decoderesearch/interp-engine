@@ -74,8 +74,10 @@ files and why they are where they are.
   pairs those values with the sampled ids into `project_generation_stream`'s per-position steps.
   Eager's stream pairs the same way from inside `steer.eager_steps`, whose `forward` is a cached-step
   `capture._capture_eager` (`use_cache=True`); `tests/test_project_generation_eager.py` holds it to
-  the read-after `project_generation`, plain and steered. `tests/test_directions.py` holds both
-  vLLM halves to the same arithmetic on CPU.
+  the read-after `project_generation`, plain and steered. `project_top` adds `top_of`, the one copy
+  of its per-row selection: the worker runs it when a wired set carries `top_n` and sends the values
+  plus `"{i}.ids"`. `tests/test_directions.py` holds both vLLM halves to the same arithmetic on CPU;
+  `tests/test_project_top_gpu.py` holds a real engine, hooked and static, to selecting client-side.
 - `probes.py` — builders for `DirectionSet`s: `linear_probe` (with a standardization folded in),
   `sae_encoder` (`b_dec` folded into the bias), `load_sae` for SAELens-format files without SAELens,
   and `from_saelens` / `load_saelens`, which import SAELens lazily — it is never a dependency. Each

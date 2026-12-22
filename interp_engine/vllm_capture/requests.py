@@ -14,7 +14,7 @@ cycle around :mod:`~interp_engine.vllm_capture._demux`.
 from __future__ import annotations
 
 import inspect
-from typing import cast
+from typing import Any, cast
 
 import torch
 
@@ -41,7 +41,7 @@ from interp_engine.vllm_capture._hooks import (
 from interp_engine.vllm_capture._hooks import position_mask as _position_mask
 from interp_engine.vllm_capture._payload import (
     attn_payload_key,
-    encode_tensor_payload,
+    encode_payload_dict,
     hook_site,
     select_stream,
 )
@@ -66,12 +66,31 @@ from interp_engine.vllm_capture.graphs import graph_debug, refuse_writes_reason
 from interp_engine.vllm_capture.loop import LOOP_TAP_NAMES, LoopVisit, gate, layer_at, looped_resid_write_reason
 from interp_engine.vllm_capture.loop_attn import LOOP_ATTN_ROLES, loop_attn_payload
 from interp_engine.vllm_capture.mhc import mhc_taps, require_available, require_steerable
+from interp_engine.vllm_capture.moe_experts import (
+    EXPERT_POINTS,
+    EXPERT_PRE_POINTS,
+    ExpertDecomposition,
+    ExpertWrite,
+    adapter_for,
+    block_inputs,
+    cached_decompose,
+    cached_decomposition,
+    call_key,
+    find_moe_block,
+    global_expert_write,
+    globally_steered,
+    pre_wanted,
+    require,
+    want_pre,
+)
 from interp_engine.vllm_capture.steering import _make_steer_modifiers
 
 # --- the per-request combined hook body ---------------------------------------
 
 
-def _process_point(demux: _Demux, site: Address, full: torch.Tensor) -> torch.Tensor:
+def _process_point(
+    demux: _Demux, site: Address, full: torch.Tensor, steer: bool = True, view: Any = None
+) -> torch.Tensor:
     """Apply per-request steering/lens then capture at one hook ``site``.
 
     Returns the (possibly steered) tensor; identity object when unmodified so callers
@@ -83,6 +102,11 @@ def _process_point(demux: _Demux, site: Address, full: torch.Tensor) -> torch.Te
     are axes of the single tensor this hook already sees. So the capture loop is over the
     *addresses* a request asked for at this site, while steering stays per-site: a steer writes the
     tensor the module goes on to consume, which is the whole stack.
+
+    ``steer=False`` captures only: for a site whose writes are applied elsewhere (``expert_act``, whose
+    steer is a correction to the MoE block's output -- see :func:`_mk_expert_write_hooks`).
+    ``view(rid, start, end, rows)`` is what a request keeps of its rows, where that differs per request
+    (``expert_act`` with a neuron selection, :func:`_expert_selection_view`).
     """
     meta = demux.current_meta
     if meta is None:
@@ -90,9 +114,9 @@ def _process_point(demux: _Demux, site: Address, full: torch.Tensor) -> torch.Te
     req_ids, seq_lens = meta
     if _batch_axis(demux, site, full, sum(seq_lens)):
         rows = full[0]
-        new = _process_rows(demux, site, rows, req_ids, seq_lens)
+        new = _process_rows(demux, site, rows, req_ids, seq_lens, steer, view)
         return full if new is rows else new.unsqueeze(0)
-    return _process_rows(demux, site, full, req_ids, seq_lens)
+    return _process_rows(demux, site, full, req_ids, seq_lens, steer, view)
 
 
 def _batch_axis(demux: _Demux, site: Address, full: torch.Tensor, tokens: int) -> bool:
@@ -112,7 +136,13 @@ def _batch_axis(demux: _Demux, site: Address, full: torch.Tensor, tokens: int) -
 
 
 def _process_rows(
-    demux: _Demux, site: Address, full: torch.Tensor, req_ids: list[str], seq_lens: list[int]
+    demux: _Demux,
+    site: Address,
+    full: torch.Tensor,
+    req_ids: list[str],
+    seq_lens: list[int],
+    steer: bool = True,
+    view: Any = None,
 ) -> torch.Tensor:
     if full.dim() not in (2, 3) or full.shape[0] < sum(seq_lens):
         # Fewer rows than the layout expects (unexpected shape); skip rather than corrupt.
@@ -123,7 +153,7 @@ def _process_rows(
     for i, full_id in enumerate(req_ids):
         end = start + seq_lens[i]
         rid = _resolve_rid(demux, full_id)
-        steer_entry = demux.steer_mods.get(rid, {}).get(site)
+        steer_entry = demux.steer_mods.get(rid, {}).get(site) if steer else None
         wanted = [a for a in demux.cap_points.get(rid, ()) if hook_site(a) == site]
 
         if steer_entry is not None:
@@ -144,6 +174,8 @@ def _process_rows(
             captured = seg
         else:
             captured = full[start:end]
+        if view is not None and wanted:
+            captured = view(rid, start, end, captured)
 
         for address in wanted:
             row = captured if address.stream is None else select_stream(captured, address.stream, str(address))
@@ -368,6 +400,227 @@ def _mk_mhc_recorder(demux: _Demux, site: Address):
     return _record
 
 
+def _mk_expert_hook(demux: _Demux, site: Address, block: torch.nn.Module, kind: str):
+    """Capture of ``expert_act`` / ``expert_indices`` / ``expert_weights`` / ``expert_gate`` / ``expert_up``
+    at an MoE block.
+
+    They share one rebuild per forward (:func:`~interp_engine.vllm_capture.moe_experts.cached_decompose`),
+    so asking for all of them costs what asking for one does. Returns None: the block runs on its input.
+    A request that also steers ``expert_act`` here captures the steered activation, as at every other
+    point; the steer itself lands on the block's output (:func:`_mk_expert_write_hooks`). So does one
+    captured while a global steer (``set_steering``) is installed there.
+    """
+
+    adapter = adapter_for(block, kind)
+
+    def _pre(_m, args, kwargs):  # noqa: ANN001
+        if demux.current_meta is None:
+            return
+        fid = demux.dbg_exec_calls
+        if site.name in EXPERT_PRE_POINTS:
+            # The unsteered pre-activations: a steer of ``expert_act`` acts after them.
+            decomp = cached_decompose(block, kind, args, kwargs, fid, pre=True)
+            _process_point(demux, site, decomp.point(site.name), steer=False)
+            return
+        if site.name != "expert_act":
+            decomp = cached_decompose(block, kind, args, kwargs, fid, acts=False)
+            _process_point(demux, site, decomp.point(site.name), steer=False)
+            return
+        globally = global_expert_write(block, site.layer) is not None
+        wanted = None if globally else _expert_selection_union(demux, site, adapter.d_expert)
+        if wanted is not None:
+            # Every request here asked for a few neurons: rebuild those and nothing else.
+            routing = cached_decompose(block, kind, args, kwargs, fid, acts=False)
+            x, _ = block_inputs(block, kind, args, kwargs)
+            with torch.no_grad():
+                compact, units = adapter.select_acts(x, routing.indices, wanted)
+            view = _expert_selection_view(demux, site, routing.indices, adapter.d_expert, units)
+            _process_point(demux, site, compact, steer=False, view=view)
+            return
+        decomp = cached_decompose(block, kind, args, kwargs, fid, pre=pre_wanted(block))
+        value = _steered_expert_acts(demux, site, globally_steered(block, site.layer, adapter, decomp))
+        view = _expert_selection_view(demux, site, decomp.indices, adapter.d_expert)
+        _process_point(demux, site, value, steer=False, view=view)
+
+    return _pre
+
+
+def _expert_selection_union(demux: _Demux, site: Address, d_expert: int) -> dict[int, list[int]] | None:
+    """``{expert: [unit]}`` over the requests in this forward that capture ``site``, when every one of them
+    registered a neuron selection there and none steers it; None otherwise (the full rebuild is needed)."""
+    selections = demux.__dict__.get("expert_select")
+    meta = demux.current_meta
+    if not selections or meta is None or _expert_write_segments(demux, site):
+        return None
+    union: dict[int, set[int]] = {}
+    for full_id in meta[0]:
+        rid = _resolve_rid(demux, full_id)
+        if not any(hook_site(a) == site for a in demux.cap_points.get(rid, ())):
+            continue
+        flat = selections.get(rid, {}).get(site.layer)
+        if flat is None:
+            return None
+        for n in flat.tolist():
+            union.setdefault(n // d_expert, set()).add(n % d_expert)
+    return {e: sorted(us) for e, us in union.items()} if union else None
+
+
+def _expert_selection_view(
+    demux: _Demux, site: Address, indices: torch.Tensor, d_expert: int, units: torch.Tensor | None = None
+) -> Any:
+    """For a request that registered a neuron selection at ``site``: keep ``[tokens, n_selected]``,
+    each selected ``(expert, unit)``'s activation where the token routed to it and 0 elsewhere, instead
+    of the full ``[tokens, top_k, d_expert]``. None when no request in this forward selected.
+
+    ``units`` is given when the rows are a targeted rebuild's ``[tokens, top_k, len(units)]``
+    (:meth:`~interp_engine.vllm_capture.moe_experts.ExpertAdapter.select_acts`): column ``j`` is unit ``units[j]``.
+    """
+    selections = demux.__dict__.get("expert_select")
+    if not selections:
+        return None
+
+    def _view(rid: str, start: int, end: int, rows: torch.Tensor) -> torch.Tensor:
+        flat = selections.get(rid, {}).get(site.layer)
+        if flat is None:
+            return rows
+        flat = flat.to(rows.device)
+        experts, cols = flat // d_expert, flat % d_expert
+        if units is not None:
+            cols = torch.searchsorted(units.to(rows.device), cols)
+        hit = indices[start:end].unsqueeze(-1) == experts  # [n, k, S]
+        return (rows[:, :, cols] * hit.to(rows.dtype)).sum(1)  # [n, S]
+
+    return _view
+
+
+def worker_register_expert_selection(worker: object, req_id: str, selection: dict[int, list[int]]) -> None:
+    """Keep only these neurons of ``expert_act`` for ``req_id``: ``{layer: [expert * d_expert + unit]}``.
+
+    Call before the request runs, beside ``register_capture`` for the same ``expert_act.{layer}``
+    addresses; dropped when the request is collected. What comes back per layer is ``[tokens, n]``.
+    """
+    demux = _get_demux(worker)
+    store = demux.__dict__.setdefault("expert_select", {})
+    store[req_id] = {int(layer): torch.tensor(ids, dtype=torch.long) for layer, ids in selection.items()}
+
+
+def _expert_write_segments(demux: _Demux, site: Address) -> list[tuple[int, int, tuple]]:
+    """``(start, end, steer entry)`` for each request in this forward that writes ``site``."""
+    meta = demux.current_meta
+    if meta is None:
+        return []
+    req_ids, seq_lens = meta
+    out, start = [], 0
+    for full_id, n in zip(req_ids, seq_lens, strict=True):
+        entry = demux.steer_mods.get(_resolve_rid(demux, full_id), {}).get(site)
+        if entry is not None:
+            out.append((start, start + n, entry))
+        start += n
+    return out
+
+
+def _expert_delta(entry: tuple, slots: torch.Tensor, sub: torch.Tensor) -> torch.Tensor | None:
+    """One request's change to its routed support activations, or None where its steer does not apply.
+
+    The same prompt-only and masked-position rules :func:`_process_rows` gives every other write.
+    """
+    write, skip, prompt_len, generated = entry
+    n = slots.shape[0]
+    if not generated and n == 1:
+        return None
+    delta = write.delta(sub, slots)
+    if skip and n == prompt_len:
+        rows = torch.tensor(sorted(i for i in skip if 0 <= i < n), dtype=torch.long, device=delta.device)
+        delta[rows] = 0
+    return delta
+
+
+def _steered_expert_acts(demux: _Demux, site: Address, decomp: ExpertDecomposition) -> torch.Tensor:
+    """``decomp.acts`` with each steering request's change applied to its rows, so capture reports the
+    activation the block's output was corrected to. ``decomp`` already carries any global steer at the
+    site (:func:`~interp_engine.vllm_capture.moe_experts.globally_steered`), which a request's ops read."""
+    acts = decomp.acts
+    for start, end, entry in _expert_write_segments(demux, site):
+        write = entry[0]
+        part = decomp.rows(start, end)
+        slots = write.slots(part.indices)
+        delta = _expert_delta(entry, slots, write.acts_from_decomposition(part, slots))
+        if delta is None:
+            continue
+        if acts is decomp.acts:
+            acts = acts.clone()
+        write.add_to(acts[start:end], slots, delta)
+    return acts
+
+
+def _mk_expert_write_hooks(demux: _Demux, site: Address, block: torch.nn.Module, kind: str):
+    """``(pre, post)`` forward hooks that steer ``expert_act`` at an MoE block.
+
+    The fused kernel never exposes the activation, so the write is a correction to its *output*: the
+    down projection is linear, so a change ``delta`` to slot ``(t, e)`` moves the block's output by
+    ``w[t, e] * W2[e] @ delta`` (:class:`~interp_engine.vllm_capture.moe_experts.ExpertWrite`). The pre
+    hook works it out from the block's input -- before the call, because some fused kernels write
+    their output over their input -- and the post hook adds it to what the kernel returned. Only the
+    experts a steering vector touches are rebuilt, and only where capture has not rebuilt them already.
+
+    Under a global steer at the same site (``set_steering``), a request's ops read the globally steered
+    activation, and its correction is the change it makes on top; the global hook adds its own.
+    """
+    adapter = adapter_for(block, kind)
+    slot_name = f"_ie_expert_write_{site}"
+
+    def _pre(_m, args, kwargs):  # noqa: ANN001
+        block.__dict__.pop(slot_name, None)
+        segments = _expert_write_segments(demux, site)
+        if not segments:
+            return
+        x, logits = block_inputs(block, kind, args, kwargs)
+        x = x.reshape(-1, x.shape[-1])
+        decomp = cached_decomposition(block, call_key(block, kind, args, kwargs, demux.dbg_exec_calls))
+        with torch.no_grad():
+            weights, ids = (decomp.weights, decomp.indices) if decomp is not None else adapter.route(x, logits)
+            correction = torch.zeros(x.shape[0], adapter.d_model, dtype=torch.float32, device=x.device)
+            globally = global_expert_write(block, site.layer)
+            for start, end, entry in segments:
+                write = entry[0]
+                slots = write.slots(ids[start:end])
+                part = None
+                if decomp is not None and decomp.has_acts:
+                    part = ExpertDecomposition(ids[start:end], weights[start:end], decomp.acts[start:end])
+                    sub = write.acts_from_decomposition(part, slots)
+                else:
+                    sub = write.support_acts(adapter, x[start:end], slots)
+                if globally is not None:
+                    _, g_delta = globally.apply(adapter, ids[start:end], x=x[start:end], decomp=part)
+                    sub = sub + globally.laid_onto(write, g_delta).view(sub.shape)
+                delta = _expert_delta(entry, slots, sub)
+                if delta is not None:
+                    correction[start:end] = write.correction(adapter, delta, slots, weights[start:end])
+        if adapter.adds_correction():
+            block.__dict__[slot_name] = correction
+
+    def _post(_m, _args, _kwargs, output):  # noqa: ANN001
+        correction = block.__dict__.pop(slot_name, None)
+        if correction is None:
+            return None
+        out = output[0] if isinstance(output, tuple) else output
+        new = out + correction.reshape(out.shape).to(out.dtype)
+        return (new, *output[1:]) if isinstance(output, tuple) else new
+
+    return _pre, _post
+
+
+class _Handles:
+    """Several hook handles that come off together, as the demux's one handle per site."""
+
+    def __init__(self, handles: list) -> None:
+        self.handles = handles
+
+    def remove(self) -> None:
+        for h in self.handles:
+            h.remove()
+
+
 def _mk_attn_hook(demux: _Demux, site: Address):
     # Resolved once, at install, so a layerless site fails where the caller can see it rather than
     # inside a forward on the worker.
@@ -473,6 +726,8 @@ _DEMUX_OUT_HOOKS = {
 #: One factory for all five, because which kernel output each one is is the wrapper's business rather
 #: than the recorder's -- see :mod:`~interp_engine.vllm_capture.mhc`.
 _DEMUX_MHC_HOOKS = dict.fromkeys(sorted(MHC_KERNEL_POINTS), _mk_mhc_recorder)
+#: Installed by :func:`_install_hook`'s MoE branch, which needs the block and its kind as well.
+_DEMUX_EXPERT_HOOKS = dict.fromkeys(EXPERT_POINTS, _mk_expert_hook)
 
 
 def _install_hook(worker: object, demux: _Demux, site: Address):
@@ -498,6 +753,24 @@ def _install_hook(worker: object, demux: _Demux, site: Address):
             # pattern's inputs from inside the fused attention (`vllm_capture.loop_attn`).
             return L.attn_tap.register_forward_pre_hook(_mk_loop_attn_hook(demux, site))
         return _attn_op_module(L).register_forward_pre_hook(gate(L, _mk_attn_hook(demux, site)))
+    if name in EXPERT_POINTS:
+        # Per-expert MoE neurons and the routing that indexes them: rebuilt at the MoE block from its
+        # own input, not read off a module boundary (see `vllm_capture.moe_experts`). Off the point table
+        # for now, like `attn` above. The adapter is built here so an unsupported block (a quantized
+        # FusedMoE, a TP-sharded one) is refused at registration rather than inside the forward.
+        block, kind = find_moe_block(L)
+        require(block, kind, name)
+        handles = [
+            block.register_forward_pre_hook(gate(L, _mk_expert_hook(demux, site, block, kind)), with_kwargs=True)
+        ]
+        if name in EXPERT_PRE_POINTS:
+            handles.append(want_pre(block))
+        if name == "expert_act":
+            # Registered after capture's, so a request that captures and steers rebuilds the block once.
+            pre, post = _mk_expert_write_hooks(demux, site, block, kind)
+            handles.append(block.register_forward_pre_hook(gate(L, pre), with_kwargs=True))
+            handles.append(block.register_forward_hook(gate(L, post), with_kwargs=True))
+        return _Handles(handles)
     mhc = _DEMUX_MHC_HOOKS.get(name)
     if mhc is not None:
         # Not a module hook: the tap is on the mHC kernel function the layer calls, and the handle it
@@ -572,9 +845,35 @@ def worker_register_capture(worker: object, req_id: str, points: list[str]) -> N
         _ensure_hook(worker, demux, site)
 
 
-def worker_collect_request(worker: object, req_id: str) -> dict[str, tuple]:
-    """Collect + deregister ``req_id``'s captures (concatenated per point) -> payloads."""
-    return {key: encode_tensor_payload(t) for key, t in collect_request_rows(worker, req_id).items()}
+def worker_collect_request(
+    worker: object, req_id: str, rows: list[int] | None = None, n_prompt: int | None = None
+) -> dict[str, tuple]:
+    """Collect + deregister ``req_id``'s captures (concatenated per point) -> payloads.
+
+    With ``rows`` and ``n_prompt``, each point is checked for a whole prompt and then cut to those
+    rows here, so a short capture of a long prompt sends one row per point rather than all of them.
+    """
+    out = collect_request_rows(worker, req_id)
+    if rows is not None and n_prompt is not None:
+        out = pick_prompt_rows(out, rows, int(n_prompt))
+    return encode_payload_dict(out)
+
+
+def pick_prompt_rows(captured: dict[str, torch.Tensor], rows: list[int], n_prompt: int) -> dict[str, torch.Tensor]:
+    """``rows`` of each point's whole-prompt capture; a point with any other row count raises.
+
+    The same rule the client applies to an unpicked capture (``_assert_full_prompt_captured``), since a
+    short capture picked by position would be the wrong rows rather than an error.
+    """
+    out: dict[str, torch.Tensor] = {}
+    for key, tensor in captured.items():
+        if int(tensor.shape[0]) != n_prompt:
+            raise RuntimeError(
+                f"vLLM capture returned {int(tensor.shape[0])} rows of {key} for a {n_prompt}-token prompt. "
+                "Most likely this request reached the prefix cache (see VLLMModel._prompt)."
+            )
+        out[key] = tensor[torch.tensor(rows, dtype=torch.long, device=tensor.device)]
+    return out
 
 
 def collect_request_rows(worker: object, req_id: str) -> dict[str, torch.Tensor]:
@@ -582,6 +881,7 @@ def collect_request_rows(worker: object, req_id: str) -> dict[str, torch.Tensor]
     demux = _get_demux(worker)
     caps = demux.captures.pop(req_id, {})
     pts = demux.cap_points.pop(req_id, set())
+    demux.__dict__.get("expert_select", {}).pop(req_id, None)
     for site in {hook_site(a) for a in pts}:
         _release_hook(demux, site)
     _maybe_unregister(demux, req_id)
@@ -606,7 +906,7 @@ def worker_drain_request(worker: object, req_id: str) -> dict[str, tuple]:
     Safe against a concurrent forward for the same reason hook installation is: a
     ``collective_rpc`` runs between forwards in the worker's single-threaded step loop.
     """
-    return {key: encode_tensor_payload(t) for key, t in drain_request_rows(worker, req_id).items()}
+    return encode_payload_dict(drain_request_rows(worker, req_id))
 
 
 def drain_request_rows(worker: object, req_id: str) -> dict[str, torch.Tensor]:
@@ -698,6 +998,19 @@ def _write_site(worker: object, spec: dict) -> Address:
     if reason is not None:
         raise ValueError(reason)
     _refuse_mhc_steer(point)
+    if point in EXPERT_POINTS:
+        if point in EXPERT_PRE_POINTS:
+            raise ValueError(
+                f"cannot steer {point!r}: it is capture-only, the half of the experts' first GEMM the "
+                "activation is computed from; steer 'expert_act' (a neuron of one expert) instead"
+            )
+        if point != "expert_act":
+            raise ValueError(
+                f"cannot steer {point!r}: it is the router's decision, which the fused kernel takes inside "
+                "the block; steer 'expert_act' (a neuron of one expert) or the dense points around the block"
+            )
+        # Refuse a block the rebuild cannot serve (unknown format, TP, EP) here, not mid-forward.
+        require(*find_moe_block(layer_at(_worker_model(worker), layer)), "expert_act")
     if (why := looped_resid_write_reason(layer_at(_worker_model(worker), layer), point)) is not None:
         # Refused here too, since a worker that installed the write would see it discarded rather than fail.
         raise ValueError(f"cannot steer {point} on layer {layer}: {why}")
@@ -749,6 +1062,12 @@ def worker_register_steering(
         site = _write_site(worker, s)
         by_site.setdefault(site, []).append(shard_write_spec(model, site, s))
     for site, group in by_site.items():
+        if site.name == "expert_act":
+            adapter = adapter_for(*find_moe_block(layer_at(model, int(site.layer or 0))))
+            modify = ExpertWrite(group, adapter.n_experts, adapter.d_expert, demux.dev)
+            mods[site] = (modify, skip_set, int(prompt_len), bool(steer_generated))
+            _ensure_hook(worker, demux, site)
+            continue
         modify = _make_steer_modifiers(group, demux.dev, demux.dt)
         mods[site] = (modify, skip_set, int(prompt_len), bool(steer_generated))
         _ensure_hook(worker, demux, site)
@@ -784,6 +1103,7 @@ def worker_collect_attn_request(worker: object, req_id: str) -> dict[str, tuple]
     model = _worker_model(worker)
     layer_list = _get_layers(model)
     out: dict[str, tuple] = {}
+    tensors: dict[str, torch.Tensor] = {}
     for layer, steps in store.items():
         if not steps:
             continue
@@ -795,10 +1115,11 @@ def worker_collect_attn_request(worker: object, req_id: str) -> dict[str, tuple]
         q = gather_attn_role(layer_list[layer], "q", torch.cat([s[0] for s in steps], dim=0))
         k = gather_attn_role(layer_list[layer], "k", torch.cat([s[1] for s in steps], dim=0))
         v = gather_attn_role(layer_list[layer], "v", torch.cat([s[2] for s in steps], dim=0))
-        out[attn_payload_key("q", layer)] = encode_tensor_payload(q)
-        out[attn_payload_key("k", layer)] = encode_tensor_payload(k)
-        out[attn_payload_key("v", layer)] = encode_tensor_payload(v)
+        tensors[attn_payload_key("q", layer)] = q
+        tensors[attn_payload_key("k", layer)] = k
+        tensors[attn_payload_key("v", layer)] = v
         sinks = _attn_sinks(layer_list[layer])
         if sinks is not None:
-            out[attn_payload_key("sinks", layer)] = encode_tensor_payload(sinks)
+            tensors[attn_payload_key("sinks", layer)] = sinks
+    out.update(encode_payload_dict(tensors))
     return out

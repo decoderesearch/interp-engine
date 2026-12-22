@@ -34,6 +34,7 @@ from interp_engine.dispatch import (
     as_token_ids,
     refuse,
 )
+from interp_engine.expert_neurons import EAGER_REBUILT_EXPERT_POINTS, eager_expert_points
 from interp_engine.facts import text_config
 from interp_engine.hooks import HookManager, flat_per_head
 from interp_engine.model import EagerModel
@@ -426,6 +427,9 @@ def _capture_eager(
 
     wants_attn = any(a.name == "attn_probs" for a in addresses)
     score_layers = [a.layer for a in addresses if a.name == "attn_scores" and a.layer is not None]
+    # Per-expert MoE neurons: no module returns them, so they are rebuilt at the experts module from
+    # the routing transformers chose (`expert_neurons.eager_expert_points`).
+    expert_points = [a for a in addresses if a.name in EAGER_REBUILT_EXPERT_POINTS and a.layer is not None]
 
     # The two halves of an MoE top-k, on a block that routes inside a fused kernel: no boundary carries
     # them, so they are rebuilt after the pass from the logits the kernel routed on (see
@@ -434,7 +438,11 @@ def _capture_eager(
     conventions = {a: model.derived_routing(a.name, a.layer) for a in addresses}
     derived = [a for a in addresses if conventions[a] is not None]
     rebuilt = set(derived)
-    hookable = [a for a in addresses if a.name not in ("attn_probs", "attn_scores") and a not in rebuilt]
+    hookable = [
+        a
+        for a in addresses
+        if a.name not in ("attn_probs", "attn_scores", *EAGER_REBUILT_EXPERT_POINTS) and a not in rebuilt
+    ]
     borrowed = sorted(
         {Address(moe_routing.SOURCE_POINT, a.layer) for a in derived} - set(hookable),
         key=lambda a: a.layer or 0,
@@ -535,7 +543,11 @@ def _capture_eager(
 
         return _reader
 
-    with HookManager() as hm, capture_attn_scores(model, score_layers, detach=detach) as scores:
+    with (
+        HookManager() as hm,
+        capture_attn_scores(model, score_layers, detach=detach) as scores,
+        eager_expert_points(model, expert_points, detach=detach) as expert_tensors,
+    ):
         # Distinct point names can resolve to the same ``(module, input/output)`` target:
         # ``mlp_out_post`` aliases ``mlp_out`` on every architecture without post-sublayer norms.
         # Registering one hook per target and fanning it out to each requested key keeps the alias
@@ -578,6 +590,8 @@ def _capture_eager(
         cache.output = output
         for layer, tensor in scores.items():
             cache.tensors[Address("attn_scores", layer)] = tensor
+        for address, tensor in expert_tensors.items():
+            cache.tensors[address] = tensor.reshape(*input_ids.shape, *tensor.shape[1:])
 
     missing = [str(key) for key in hookable if key not in cache.tensors]
     if missing:

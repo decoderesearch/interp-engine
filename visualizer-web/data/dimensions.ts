@@ -75,7 +75,7 @@ export const DIMENSIONS: DimensionSpec[] = [
     step: 1,
     requires: "moe",
     boundedBy: "experts",
-    help: "Experts each token is routed to. Sets the width of expert_weights and expert_indices.",
+    help: "Experts each token is routed to. Sets the width of expert_weights, expert_indices, expert_act, expert_gate and expert_up.",
   },
   {
     key: "streams",

@@ -101,3 +101,45 @@ def test_z_is_the_attention_output_before_its_gate():
     running[0] = visit
     wrapped(*args, torch.empty(4, 6), 0)
     torch.testing.assert_close(seen[0], z_true, rtol=1e-5, atol=1e-5)
+
+
+def test_a_padded_forward_reads_only_its_live_rows(monkeypatch):  # noqa: ANN001
+    """A piecewise graph pads 13 prompt tokens to 16; the attention metadata says 13 are live. The taps
+    must see 13 rows (the pattern came back ``[heads, 16, 16]`` before)."""
+    import contextlib
+    import sys
+    import types
+
+    from interp_engine.vllm_capture.loop_attn import tapped_inner_attention
+
+    class _Tap(torch.nn.Module):
+        def forward(self, x):  # noqa: ANN001
+            return x
+
+    class _Visit:
+        def __init__(self):
+            self.inner_taps = torch.nn.ModuleDict({n: _Tap() for n in ("z", "value", "router_logits")})
+            self.attn_tap = _Tap()
+
+    class _Attn:
+        def _pass_cache(self, pass_idx):  # noqa: ANN001
+            return "layer.0", torch.empty(0)
+
+    metadata = {"layer.0": types.SimpleNamespace(num_actual_tokens=13)}
+    context = types.SimpleNamespace(attn_metadata=metadata)
+    fake = types.ModuleType("vllm.forward_context")
+    fake.get_forward_context = lambda: context  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "vllm.forward_context", fake)
+
+    gate = torch.randn(16, 6)
+
+    def kernel(positions, q, r, g, sinks, k, v, kd, vd, tau, output, pass_idx):  # noqa: ANN001
+        output.copy_(torch.sigmoid(g))
+
+    visit = _Visit()
+    seen = []
+    visit.inner_taps["z"].register_forward_hook(lambda _m, a, _o: seen.append(a[0]))
+    wrapped = tapped_inner_attention(_Attn(), kernel, lambda: visit, lambda _v: contextlib.nullcontext())
+    wrapped(None, None, None, gate, None, None, None, None, None, None, torch.empty(16, 6), 0)
+    assert seen[0].shape == (13, 6)
+    torch.testing.assert_close(seen[0], torch.ones(13, 6))

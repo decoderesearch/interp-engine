@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from interp_engine.steer import GenStep
 
 MANIFEST_VERSION = 1
-MANIFEST_DIGEST = "bd24261816250b57"
+MANIFEST_DIGEST = "362d1a4932aa790f"
 
 __all__ = [
     "DirectionLogitsTopK",
@@ -35,6 +35,7 @@ __all__ = [
     "MANIFEST_VERSION",
     "ProjectedGeneration",
     "ProjectionStep",
+    "TopProjection",
 ]
 
 
@@ -176,6 +177,16 @@ class ProjectionStep:
     """Per DirectionSet, in order, [k] float32."""
 
 
+@dataclass(frozen=True)
+class TopProjection:
+    """One DirectionSet's largest values per row, as project_top returns them."""
+
+    ids: torch.Tensor
+    """[n_prompt_tokens, min(top_n, k)] int64: which of the set's directions, largest value first."""
+    values: torch.Tensor
+    """[n_prompt_tokens, min(top_n, k)] float32: their values, as project gives them."""
+
+
 @runtime_checkable
 class EngineAPI(Protocol):
     """The surface every backend model object satisfies."""
@@ -307,6 +318,22 @@ class EngineAPI(Protocol):
         arrives, so the last generated token is the last step's next_token_id. Each step is
         yielded once its rows and its next token have both landed, so the read-out can be watched
         as the generation runs.
+        """
+        ...
+
+    async def project_top(
+        self,
+        prompt_token_ids: Sequence[int],
+        directions: Sequence[DirectionSet],
+        *,
+        top_n: int = 32,
+        steering_spec: Any = None,
+    ) -> list[TopProjection]:
+        """project, keeping each row's top_n largest values and which directions they belong to: per
+        set, ids and values of [n_prompt_tokens, min(top_n, k)], largest first. What a feature
+        dashboard reads from an SAE encoder. Where a worker runs the forward, it projects and
+        selects, so only the top_n values and ids cross, not k values per row. Ties, and rows
+        with fewer than top_n nonzero values, are ordered as torch.topk orders them.
         """
         ...
 

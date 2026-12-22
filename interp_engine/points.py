@@ -86,6 +86,11 @@ class Width(Enum):
     KV_HEADS = "n_kv_heads * head_dim"
     NEURONS = "d_mlp"
     ROUTING = "experts"
+    # One MoE neuron basis per routing slot: ``[tokens, top_k, d_expert]``, each slot's expert's hidden
+    # activation. vLLM shards ``d_expert`` under TP as it shards ``d_mlp``, but this point is rebuilt
+    # rather than read off the kernel, and under TP every rank rebuilds it whole from the checkpoint
+    # (`vllm_capture.moe_experts.FusedMoEAdapter`): rank 0 already holds all of it, so it is not sharded.
+    EXPERT_NEURONS = "top_k * d_expert"
     SCORES = "n_heads * query * key"
     VOCAB = "vocab_size"
     # A hyper-connection trunk's residual streams (DeepSeek-V4's `hc_mult`). Answering this enum's
@@ -204,18 +209,51 @@ POINTS: tuple[PointSpec, ...] = (
         "expert_weights",
         _L,
         Width.ROUTING,
-        _NONE,
+        _HOOKS,
         token_flattened=True,
-        note="unreachable: the top-k happens inside the FusedMoE kernel, which takes the logits and "
-        "returns the combined output with the selection never materialized",
+        note="the top-k happens inside the fused MoE kernel on vLLM, so the worker runs the block's own "
+        "router on the block's input to get it, in vllm_capture.moe_experts; served at any tensor or "
+        "expert parallel size, and under vllm-static through an eager break",
     ),
     _p(
         "expert_indices",
         _L,
         Width.ROUTING,
-        _NONE,
+        _HOOKS,
         token_flattened=True,
         note="see expert_weights; integer-valued, so it is the one point that is not a differentiable activation",
+    ),
+    _p(
+        "expert_act",
+        _L,
+        Width.EXPERT_NEURONS,
+        _HOOKS,
+        module_resolved=False,
+        note="each routing slot's expert's hidden activation, act(gate) * up, before the down projection "
+        "and the routing weight; rebuilt at the MoE block from its input on both backends, since no "
+        "module returns it (vLLM's fused kernels never materialize it at all), from the checkpoint's "
+        "weights where the block's are quantized or sharded; checkpoint formats without a decoder "
+        "are refused with the reason",
+    ),
+    _p(
+        "expert_gate",
+        _L,
+        Width.EXPERT_NEURONS,
+        _HOOKS,
+        module_resolved=False,
+        note="each routing slot's expert's gate projection, before the activation (no clamp or softcap): "
+        "the half of the first GEMM expert_act's activation is applied to; served wherever expert_act is, "
+        "from the same rebuild; the activation is positive exactly where it is, so 'the gate is open' is "
+        "expert_gate > 0; capture-only",
+    ),
+    _p(
+        "expert_up",
+        _L,
+        Width.EXPERT_NEURONS,
+        _HOOKS,
+        module_resolved=False,
+        note="the other half of expert_gate's GEMM: each routing slot's expert's up projection before the "
+        "activation (no clamp or softcap), served wherever expert_act is, from the same rebuild; capture-only",
     ),
     _p("mlp_out", _L, Width.D_MODEL, _HOOKS),
     _p("mlp_out_post", _L, Width.D_MODEL, _HOOKS),

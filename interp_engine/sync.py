@@ -45,6 +45,7 @@ if TYPE_CHECKING:
         FinalNormFold,
         ProjectedGeneration,
         ProjectionStep,
+        TopProjection,
     )
     from interp_engine.autograd_support import GradSupport
     from interp_engine.protocol import Point
@@ -249,6 +250,19 @@ class SyncModel:
         return self._runner.run(
             self._model.project(prompt_token_ids, directions, steering_spec=steering_spec),
             what="project()",
+        )
+
+    def project_top(
+        self,
+        prompt_token_ids: Sequence[int],
+        directions: Sequence[DirectionSet],
+        *,
+        top_n: int = 32,
+        steering_spec: Any = None,
+    ) -> list[TopProjection]:
+        return self._runner.run(
+            self._model.project_top(prompt_token_ids, directions, top_n=top_n, steering_spec=steering_spec),
+            what="project_top()",
         )
 
     def capture_generation(

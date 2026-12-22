@@ -132,6 +132,12 @@ const UNMAPPED_TLENS: Record<string, string> = {
   router_logits: "TL hooks the softmax over all experts, not the logits.",
   expert_weights:
     "TL's hook_expert_weights is pre-top-k, over every expert, so it is a different tensor.",
+  expert_act:
+    "TL hooks each expert's own MLP over only the tokens routed to it, not one [tokens, top_k] basis.",
+  expert_gate:
+    "TL hooks each expert's own MLP over only the tokens routed to it, not one [tokens, top_k] basis.",
+  expert_up:
+    "TL hooks each expert's own MLP over only the tokens routed to it, not one [tokens, top_k] basis.",
 };
 
 const TLENS_CAVEATS: Record<string, string> = {

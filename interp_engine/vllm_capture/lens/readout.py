@@ -78,8 +78,12 @@ def _lens_topk(
     softcap: float | None,
     mask: torch.Tensor | None,
     rows_per_group: int,
+    normed: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Norm + unembed + top-k for already-staged rows. Returns ``(top_idx, top_probs)``.
+
+    ``normed``, when given, is a ``[n_rows]`` bool marking rows that are the final norm's output
+    already (a looped trunk's decoded vector): those go to the unembed as they are.
 
     ``rows`` is ``[n_rows, d_model]`` on the model's device and dtype, laid out as contiguous
     groups of ``rows_per_group`` (one group per position, the group's last row being the
@@ -89,9 +93,11 @@ def _lens_topk(
     """
     with torch.no_grad():
         model_any: Any = model
-        normed = _worker_final_norm(model)(rows)
-        normed = normed[0] if isinstance(normed, tuple) else normed
-        logits = model_any.compute_logits(normed)
+        out = _worker_final_norm(model)(rows)
+        out = out[0] if isinstance(out, tuple) else out
+        if normed is not None:
+            out = torch.where(normed.to(out.device)[:, None], rows.to(out.dtype), out)
+        logits = model_any.compute_logits(out)
         if softcap is not None and _worker_applied_softcap(model) is None:
             cap = float(softcap)
             logits = cap * torch.tanh(logits / cap)
@@ -285,6 +291,13 @@ def worker_lens_capture_readout(
         if spec.get("final_layer") is None:
             raise ValueError("final_stream_reduce needs final_layer")
         final_layer = int(spec["final_layer"])
+    # A looped trunk decodes a mix of every block, not its last visit's partial: the client asks for
+    # `final_norm` beside the layers, and the last layer is read from it, as the model reads it.
+    final_output = bool(spec.get("final_output"))
+    if final_output:
+        if spec.get("final_layer") is None:
+            raise ValueError("final_output needs final_layer")
+        final_layer = int(spec["final_layer"])
     head: StreamHead | None = None
     if "head" in (stream_reduce, final_stream_reduce):
         head = worker_stream_head(worker)
@@ -335,6 +348,12 @@ def worker_lens_capture_readout(
         cached = reduced.get(int(layer))
         if cached is not None:
             return cached
+        if final_output and int(layer) == final_layer:
+            found = rows_by_key.get("final_norm")
+            if found is None:
+                raise RuntimeError(f"lens read-out asked for the decoded rows, which {req_id} did not capture")
+            reduced[int(layer)] = found
+            return found
         key = format_address(Address(point, int(layer)))
         found = rows_by_key.get(key)
         if found is None:
@@ -417,7 +436,9 @@ def worker_lens_capture_readout(
             blocks: list[torch.Tensor] = []
             for layer in layers:
                 block = rows_for(layer)[start:end]
-                if use_jacobian and layer in jacobians:
+                if final_output and layer == final_layer:
+                    pass  # what the model decodes: no transport, and already normed
+                elif use_jacobian and layer in jacobians:
                     j_bar = jacobians[layer]
                     block = block.to(j_bar.dtype) @ j_bar.T
                 blocks.append(block.to(device=param.device, dtype=param.dtype))
@@ -430,6 +451,11 @@ def worker_lens_capture_readout(
                 softcap=softcap,
                 mask=mask,
                 rows_per_group=len(layers),
+                normed=(
+                    torch.tensor([final_output and layer == final_layer for layer in layers]).repeat(end - start)
+                    if final_output and final_layer in layers
+                    else None
+                ),
             )
             idx_chunks.append(top_idx.to(torch.int64))
             prob_chunks.append(top_probs.to(torch.float32))

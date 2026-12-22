@@ -195,7 +195,9 @@ def report_model(facts: mem.ModelMemoryFacts, args: argparse.Namespace) -> dict[
             f"{deq / mem.GIB:.1f} GiB if transformers cannot find its kernels and dequantizes"
         )
     print(
-        f"  shape            {facts.n_layers} layers, d_model {facts.d_model}, "
+        f"  shape            {facts.n_layers} layers"
+        + (f" ({facts.physical_layers} decoder layers, looped)" if facts.physical_layers else "")
+        + f", d_model {facts.d_model}, "
         f"{facts.n_kv_heads} kv heads x {facts.head_dim}, vocab {facts.vocab_size:,}"
     )
     if facts.recurrent_layers:
@@ -401,7 +403,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--quantization",
         default="",
         choices=["", *mem.QUANTIZATIONS],
-        help="quantize a wider checkpoint on load: fp8 (vLLM), bnb-4bit (either), bnb-8bit (eager)",
+        help="quantize a wider checkpoint on load: fp8 (vLLM), bnb-4bit or bnb-8bit (eager)",
     )
     p.add_argument(
         "--kv-cache-dtype",

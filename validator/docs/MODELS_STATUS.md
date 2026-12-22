@@ -46,7 +46,7 @@ family. The full matrix, with per-point cosines and the command to reproduce any
 | `Glm4ForCausalLM` | `zai-org/GLM-4-9B-0414` | nnsight, tlens_v3, vllm, vllm-static |
 | `GptOssForCausalLM` | `openai/gpt-oss-20b` | nnsight, tlens_v2, tlens_v3, vllm, vllm-static |
 | `GraniteForCausalLM` | `ibm-granite/granite-3.3-2b-instruct` | nnsight, tlens_v3, vllm, vllm-static |
-| `GraniteMoeForCausalLM` | `ibm-granite/granite-3.0-1b-a400m-base` | nnsight, tlens_v3, vllm, vllm-static |
+| `GraniteMoeForCausalLM` | `ibm-granite/granite-3.0-1b-a400m-base` | nnsight, tlens_v3 |
 | `Lfm2ForCausalLM` | `LiquidAI/LFM2.5-230M` | nnsight, tlens_v3, vllm, vllm-static |
 | `Lfm2MoeForCausalLM` | `LiquidAI/LFM2-8B-A1B` | nnsight, tlens_v3, vllm, vllm-static |
 | `LlamaForCausalLM` | `meta-llama/Llama-3.1-8B`<br>`meta-llama/Llama-3.3-70B-Instruct` | nnsight, tlens_v2, tlens_v3, vllm, vllm-static |
@@ -85,6 +85,7 @@ the family is filed under a weaker claim.
 | architecture | checkpoints |
 | --- | --- |
 | `DeepseekV4ForCausalLM` | `deepseek-ai/DeepSeek-V4-Flash-0731` |
+| `Inkling2LoopForConditionalGeneration` | `thinkingmachines/Inkling-2-Mini` |
 | `KimiK25ForConditionalGeneration` | `moonshotai/Kimi-K2.6` |
 
 ## Resolves, unverified numerically

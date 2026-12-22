@@ -13,7 +13,7 @@ from typing import Any
 
 import torch
 
-from interp_engine.vllm_capture._payload import attn_payload_key, encode_tensor_payload
+from interp_engine.vllm_capture._payload import attn_payload_key, encode_payload_dict
 from interp_engine.vllm_capture._tp import gather_attn_role, gather_sinks
 from interp_engine.vllm_capture._tree import _attn_module, _get_layers, _worker_model
 
@@ -295,7 +295,7 @@ def worker_collect_attn(worker: object) -> dict[str, tuple]:
             looped.update(loop_attn_payload(attn, visit, rows))
         return looped
     layer_list = _get_layers(_worker_model(worker))
-    out: dict[str, tuple] = {}
+    out: dict[str, torch.Tensor] = {}
     # Each rank holds its own heads of q/k/v; gathered here so rank 0 returns them all.
     for layer_idx, (q, k, v) in store.items():
         if requested is not None and layer_idx not in requested:
@@ -306,13 +306,13 @@ def worker_collect_attn(worker: object) -> dict[str, tuple]:
                 continue  # no k/v to pair with q: leave the layer out rather than fail the collect
             k, v = target[1], target[2]
         layer = layer_list[layer_idx]
-        out[attn_payload_key("q", layer_idx)] = encode_tensor_payload(gather_attn_role(layer, "q", q))
-        out[attn_payload_key("k", layer_idx)] = encode_tensor_payload(gather_attn_role(layer, "k", k))
-        out[attn_payload_key("v", layer_idx)] = encode_tensor_payload(gather_attn_role(layer, "v", v))
+        out[attn_payload_key("q", layer_idx)] = gather_attn_role(layer, "q", q)
+        out[attn_payload_key("k", layer_idx)] = gather_attn_role(layer, "k", k)
+        out[attn_payload_key("v", layer_idx)] = gather_attn_role(layer, "v", v)
         sinks = _attn_sinks(layer_list[layer_idx])
         if sinks is not None:
-            out[attn_payload_key("sinks", layer_idx)] = encode_tensor_payload(sinks)
-    return out
+            out[attn_payload_key("sinks", layer_idx)] = sinks
+    return encode_payload_dict(out)
 
 
 def causal_window_mask(

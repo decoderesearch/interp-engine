@@ -25,6 +25,10 @@ def _resolvable(model, point: str, layer: int | None, announced: set[str]) -> bo
     """
     from interp_engine import points
 
+    if point == "expert_act":
+        # Rebuilt at the experts module rather than read off a boundary, so it is there exactly where
+        # the routing it is indexed by is.
+        return _resolvable(model, "expert_weights", layer, announced)
     spec = points.point_spec(point)
     # The mHC rows are excluded from the branch below even though the registry marks most of them
     # `module_resolved=False`: that flag is about vLLM, where the deferred post phase leaves those

@@ -90,8 +90,8 @@ model = load_model("google/gemma-2-2b-it", backend="eager", requires_grad=True)
 ## Quantize on load
 
 A bf16 checkpoint can be narrowed as it loads, with no calibration step and no second repo.
-`quantization="fp8"` halves every linear layer on the vLLM backends; `"bnb-4bit"` quarters them on
-either backend; `"bnb-8bit"` is eager-only. The embeddings stay at the model dtype. On vLLM,
+`quantization="fp8"` halves every linear layer on the vLLM backends; `"bnb-4bit"` quarters them and
+`"bnb-8bit"` keeps 8 bits, both eager-only (vLLM 0.35 has no bitsandbytes). The embeddings stay at the model dtype. On vLLM,
 `kv_cache_dtype="fp8"` halves the paged KV cache as well, independently.
 
 ```python

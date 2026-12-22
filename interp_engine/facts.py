@@ -1946,7 +1946,7 @@ def rms_norm_eps_for_model(model: Any) -> float | None:
     """
     config = getattr(model, "config", None)
     if config is None:
-        from transformers import AutoConfig
+        from interp_engine.hf_config import AutoConfig
 
         hf_model_id = getattr(model, "hf_model_id", "")
         if not hf_model_id:

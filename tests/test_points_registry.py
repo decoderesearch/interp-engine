@@ -27,7 +27,13 @@ from interp_engine.vllm_capture import (
     MHC_KERNEL_POINTS,
     STEERABLE_POINTS,
 )
-from interp_engine.vllm_capture.requests import _DEMUX_MHC_HOOKS, _DEMUX_OUT_HOOKS, _DEMUX_PRE_HOOKS
+from interp_engine.vllm_capture._tree import EXPERT_BLOCK_POINTS
+from interp_engine.vllm_capture.requests import (
+    _DEMUX_EXPERT_HOOKS,
+    _DEMUX_MHC_HOOKS,
+    _DEMUX_OUT_HOOKS,
+    _DEMUX_PRE_HOOKS,
+)
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DOCS = ROOT / "docs"
@@ -130,14 +136,15 @@ def test_the_tlens_mapper_covers_every_point_or_declares_it_unmapped():
 def test_every_vllm_hookable_point_has_a_mechanism_on_the_vllm_tree():
     """A point declared servable but given no mechanism would be accepted and then never captured.
 
-    Three mechanisms, not two: a point is read from a module's input, from its output, or -- for the
-    five mHC quantities that are locals of a decoder layer's forward -- off a wrapped mHC kernel call.
-    The three are disjoint because each one installs something different, and a point in the wrong set
-    installs a tap that cannot fire.
+    Four mechanisms, not two: a point is read from a module's input, from its output, -- for the
+    five mHC quantities that are locals of a decoder layer's forward -- off a wrapped mHC kernel call,
+    or -- for the MoE top-k and per-expert neurons a fused kernel never returns -- rebuilt at the MoE
+    block from its input. The four are disjoint because each one installs something different, and a
+    point in the wrong set installs a tap that cannot fire.
     """
     assert points.vllm_hookable() == HOOK_CAPTURE_POINTS
-    assert HOOK_CAPTURE_POINTS == (_INPUT_POINTS | _OUTPUT_POINTS | MHC_KERNEL_POINTS)
-    mechanisms = (_INPUT_POINTS, _OUTPUT_POINTS, MHC_KERNEL_POINTS)
+    assert HOOK_CAPTURE_POINTS == (_INPUT_POINTS | _OUTPUT_POINTS | MHC_KERNEL_POINTS | EXPERT_BLOCK_POINTS)
+    mechanisms = (_INPUT_POINTS, _OUTPUT_POINTS, MHC_KERNEL_POINTS, EXPERT_BLOCK_POINTS)
     for i, first in enumerate(mechanisms):
         for second in mechanisms[i + 1 :]:
             assert not (first & second), f"a point cannot be served two ways: {sorted(first & second)}"
@@ -151,7 +158,7 @@ def test_the_per_request_demux_serves_every_hookable_point():
     a `ValueError` raised inside a forward on the worker. The two tables are pinned separately
     because they went out of step, not because one implies the other.
     """
-    served = set(_DEMUX_PRE_HOOKS) | set(_DEMUX_OUT_HOOKS) | set(_DEMUX_MHC_HOOKS)
+    served = set(_DEMUX_PRE_HOOKS) | set(_DEMUX_OUT_HOOKS) | set(_DEMUX_MHC_HOOKS) | set(_DEMUX_EXPERT_HOOKS)
     assert served == HOOK_CAPTURE_POINTS, (
         f"unserved by the demux: {sorted(HOOK_CAPTURE_POINTS - served)}; "
         f"not a hookable point: {sorted(served - HOOK_CAPTURE_POINTS)}"
@@ -159,22 +166,30 @@ def test_the_per_request_demux_serves_every_hookable_point():
     assert set(_DEMUX_PRE_HOOKS) == _INPUT_POINTS, "the demux reads a point from the wrong side"
     assert set(_DEMUX_OUT_HOOKS) == _OUTPUT_POINTS, "the demux reads a point from the wrong side"
     assert set(_DEMUX_MHC_HOOKS) == MHC_KERNEL_POINTS, "the demux serves an mHC point the wrong way"
+    assert set(_DEMUX_EXPERT_HOOKS) == EXPERT_BLOCK_POINTS, "the demux serves an MoE point the wrong way"
 
 
 def test_the_steerable_set_is_the_hookable_one_minus_what_cannot_be_written_or_said():
-    """Two exclusions from capture's set, and a caller told "not steerable" needs to know which.
+    """Three exclusions from capture's set, and a caller told "not steerable" needs to know which.
 
     The coefficients are not activations -- there is no additive edit to a doubly stochastic matrix
     that means what a steer means -- and the trunk-level points a worker spec has no way to *name*,
     since it carries the layer as an ``int``. The first is permanent and the second is a wire change,
-    so they are pinned separately rather than as one blob of exceptions.
+    so they are pinned separately rather than as one blob of exceptions. The third is the router's
+    top-k, which the fused kernel takes after any hook could change it; one expert's neurons
+    (``expert_act``) are steerable, through the down projection.
 
     Deliberately not a claim that every member is steerable on every model: ``resid_mid`` depends on
     the family's block and ``resid_streams`` on the kernel's halves composing, both refused at
     registration on the worker where a model is in hand.
     """
     assert STEERABLE_POINTS < HOOK_CAPTURE_POINTS
-    unwritable = points.mhc_coefficient_names() | _GLOBAL_POINTS
+    unwritable = (
+        points.mhc_coefficient_names()
+        | _GLOBAL_POINTS
+        | {"expert_indices", "expert_weights"}
+        | {"expert_gate", "expert_up"}  # capture-only: the expert's neurons are steered at expert_act
+    )
     assert unwritable == HOOK_CAPTURE_POINTS - STEERABLE_POINTS
     assert points.mhc_coefficient_names() == {
         f"{site}_stream_{kind}" for site in ("attn", "mlp") for kind in ("write", "mix")
@@ -182,6 +197,17 @@ def test_the_steerable_set_is_the_hookable_one_minus_what_cannot_be_written_or_s
     assert {"resid_post", "resid_pre", "resid_streams", "attn_stream_collapse", "mlp_stream_collapse"} <= (
         STEERABLE_POINTS
     )
+
+
+@pytest.mark.parametrize("name", ["expert_indices", "expert_weights"])
+def test_steering_the_routers_decision_is_refused_with_its_own_reason(name: str):
+    """Captured on vLLM but not writable: the refusal says why and where to go instead, rather than
+    falling through to "no reason is recorded"."""
+    from interp_engine.vllm_backend import _why_not_steerable
+
+    reason = _why_not_steerable(name)
+    assert "router's decision" in reason and "expert_act" in reason
+    assert "no reason is recorded" not in reason
 
 
 def test_the_width_guard_covers_the_residual_points_and_not_the_sharded_ones():
@@ -232,10 +258,10 @@ def test_a_vllm_refusal_quotes_each_points_own_reason():
     from interp_engine.vllm_backend import _validate_hook_points
 
     with pytest.raises(ValueError) as exc:
-        _validate_hook_points([("mlp_pre", 0), ("expert_weights", 1), ("nonsense", 2)])
+        _validate_hook_points([("mlp_pre", 0), ("attn_gate", 1), ("nonsense", 2)])
     message = str(exc.value)
     assert "gate_up_proj" in message, "mlp_pre's own note was not quoted"
-    assert "FusedMoE" in message, "expert_weights' own note was not quoted"
+    assert "q_proj is a real module" in message, "attn_gate's own note was not quoted"
     assert "not a canonical point name" in message, "an unknown name was silently dropped"
 
 

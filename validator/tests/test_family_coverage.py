@@ -618,4 +618,7 @@ def test_the_conditional_points_are_a_subset_of_what_is_reported() -> None:
         "router_logits",
         "expert_weights",
         "expert_indices",
+        "expert_act",
+        "expert_gate",
+        "expert_up",
     }, sorted(unprobed)

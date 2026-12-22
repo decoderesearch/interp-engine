@@ -13,6 +13,7 @@ import torch
 
 from interp_engine.steer_specs import SteerMethod, steer_method, subspace_patch_basis
 from interp_engine.vllm_capture._tree import _attn_out_proj, _get_layers, _worker_model, absent_point_reason
+from interp_engine.vllm_capture.moe_experts import EXPERT_POINTS, install_global_expert_write
 
 # --- worker-side steering (additive write-hooks) -----------------------------
 
@@ -191,22 +192,60 @@ def _make_steer_modifier(spec: dict, dev, dt):
 
 
 def worker_install_steering(worker: object, specs: list[dict]) -> None:
-    """Install steering write-hooks on the worker model.
+    """Install steering write-hooks on the worker model, replacing those an earlier call installed.
 
-    ``specs`` items: ``{"layer": int, "point": "resid_post"|"resid_pre"|"z",
+    A global lens intervention (``worker_install_lens_intervention``) installed beside them is kept;
+    :func:`worker_clear_steering` removes both.
+
+    ``specs`` items: ``{"layer": int, "point": "resid_post"|"resid_pre"|"z"|"expert_act",
     "op": a SteerMethod value, "vector": list[float], and op args ("coeff" for
     additive and orthogonal; "min"/"max" for projection_cap)}``. Applied to all token positions.
     Single request-locked use (no per-request demux). Requires enforce_eager.
+
+    ``expert_act`` takes the per-request write's vector (the flat ``n_experts * d_expert`` neuron basis)
+    and arithmetic (:class:`~interp_engine.vllm_capture.moe_experts.ExpertWrite`), and is refused where
+    a per-request steer of it would be. A layer's ``expert_act`` specs are applied in order, as one write.
+
+    All or nothing: a call that raises leaves none of its own hooks in place (the earlier call's are
+    already gone).
     """
+    previous = getattr(worker, "_np_steering_own", [])
+    for h in previous:
+        h.remove()
+    replaced = {id(h) for h in previous}
+    kept = [h for h in getattr(worker, "_np_steering", []) if id(h) not in replaced]
+    worker._np_steering = kept  # type: ignore[attr-defined]
+    worker._np_steering_own = []  # type: ignore[attr-defined]
     model = _worker_model(worker)
-    layers = _get_layers(model)
     param = next(model.parameters())
     dev, dt = param.device, param.dtype
-    handles = []
+    handles: list = []
+    try:
+        _install_steering(worker, model, specs, dev, dt, handles)
+    except BaseException:
+        for h in handles:
+            h.remove()
+        raise
+    worker._np_steering = kept + handles  # type: ignore[attr-defined]
+    worker._np_steering_own = handles  # type: ignore[attr-defined]
+
+
+def _install_steering(worker: object, model: torch.nn.Module, specs: list[dict], dev, dt, handles: list) -> None:  # noqa: ANN001
+    layers = _get_layers(model)
+    experts: dict[int, list[dict]] = {}
 
     for s in specs:
-        layer = layers[int(s["layer"])]
         point = s["point"]
+        if point in EXPERT_POINTS:
+            # The per-request gate, so the global form refuses exactly what a per-request steer would: the
+            # routing points, a block the rebuild cannot read, a graph-replaying engine.
+            from interp_engine.vllm_capture._tp import shard_write_spec
+            from interp_engine.vllm_capture.requests import _write_site
+
+            site = _write_site(worker, s)
+            experts.setdefault(int(site.layer or 0), []).append(shard_write_spec(model, site, s))
+            continue
+        layer = layers[int(s["layer"])]
         modify = _make_steer_modifier(s, dev, dt)
 
         if point == "resid_post":
@@ -254,10 +293,12 @@ def worker_install_steering(worker: object, specs: list[dict]) -> None:
         else:
             raise ValueError(f"Unsupported steering point {point!r}")
 
-    worker._np_steering = handles  # type: ignore[attr-defined]
+    for layer_index, group in experts.items():
+        handles.append(install_global_expert_write(model, layer_index, group, dev))
 
 
 def worker_clear_steering(worker: object) -> None:
     for h in getattr(worker, "_np_steering", []):
         h.remove()
     worker._np_steering = []  # type: ignore[attr-defined]
+    worker._np_steering_own = []  # type: ignore[attr-defined]

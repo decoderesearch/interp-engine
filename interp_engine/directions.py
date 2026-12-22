@@ -16,7 +16,7 @@ from typing import Any
 import torch
 
 from interp_engine.address import Address, format_address, to_address
-from interp_engine.api import DirectionSet, ProjectedGeneration, ProjectionStep
+from interp_engine.api import DirectionSet, ProjectedGeneration, ProjectionStep, TopProjection
 
 NONLINEARITIES = ("none", "relu", "jumprelu", "topk")
 
@@ -90,6 +90,23 @@ def apply_set(rows: torch.Tensor, s: DirectionSet) -> torch.Tensor:
     return apply_directions(rows, s.vectors, s.bias, s.nonlinearity, s.threshold, s.k_active)
 
 
+def check_top_n(top_n: int) -> int:
+    """``top_n`` as an int, refused unless it is at least 1."""
+    if isinstance(top_n, bool) or int(top_n) != top_n or int(top_n) < 1:
+        raise ValueError(f"top_n must be an int >= 1, got {top_n!r}.")
+    return int(top_n)
+
+
+def top_of(values: torch.Tensor, top_n: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """The ``top_n`` largest of each row of ``[n, k]`` values, largest first: ``(ids int64, values)``.
+
+    The one copy of ``project_top``'s selection, run by the vLLM worker on its own device and by a
+    backend that projects here. A set with fewer than ``top_n`` directions keeps all ``k``.
+    """
+    got = torch.topk(values, min(int(top_n), int(values.shape[-1])), dim=-1, sorted=True)
+    return got.indices.to(torch.int64), got.values
+
+
 def to_wire(s: DirectionSet) -> dict[str, Any]:
     """One set as the worker RPC takes it: tensors as payloads, the point as its canonical key."""
     from interp_engine.vllm_capture._payload import encode_tensor_payload
@@ -139,6 +156,19 @@ async def project_by_capture(
     addresses = check_directions(sets)
     captured = await model.capture(prompt_token_ids, list(dict.fromkeys(addresses)), steering_spec=steering_spec)
     return [apply_set(captured[a], s) for a, s in zip(addresses, sets, strict=True)]
+
+
+async def project_top_by_capture(
+    model: Any, prompt_token_ids: Sequence[int], sets: Sequence[DirectionSet], top_n: int, steering_spec: Any = None
+) -> list[TopProjection]:
+    """:func:`project_by_capture`, then each set's ``top_n`` per row."""
+    top_n = check_top_n(top_n)
+    values = await project_by_capture(model, prompt_token_ids, sets, steering_spec)
+    out = []
+    for v in values:
+        ids, top = top_of(v, top_n)
+        out.append(TopProjection(ids=ids, values=top))
+    return out
 
 
 async def project_generation_by_capture(

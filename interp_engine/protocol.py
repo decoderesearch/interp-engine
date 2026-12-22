@@ -59,6 +59,7 @@ if TYPE_CHECKING:
         FinalNormFold,
         ProjectedGeneration,
         ProjectionStep,
+        TopProjection,
     )
 
     # Both import this module, so their types are named here without importing them at runtime.
@@ -438,6 +439,21 @@ class InterpModel(Protocol):
         """Read each ``DirectionSet`` over one prompt's forward: per set, ``[n_prompt_tokens, k]``
         float32 on CPU. A probe is ``k = 1``; an SAE encoder is many, with a bias and a ReLU. On
         vLLM the worker projects its own rows, so only the values cross the process boundary.
+        """
+        ...
+
+    async def project_top(
+        self,
+        prompt_token_ids: Sequence[int],
+        directions: Sequence[DirectionSet],
+        *,
+        top_n: int = 32,
+        steering_spec: Any = None,
+    ) -> list[TopProjection]:
+        """:meth:`project`, keeping each row's ``top_n`` largest values: per set, a
+        :class:`~interp_engine.api.TopProjection` of ``ids`` (int64) and ``values`` (float32), each
+        ``[n_prompt_tokens, min(top_n, k)]``, largest first. For a feature dashboard over an SAE: on
+        vLLM the worker projects and selects, so only the ``top_n`` values and ids per row cross.
         """
         ...
 

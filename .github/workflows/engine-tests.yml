@@ -176,8 +176,9 @@ jobs:
     # Raised from 30 with the vLLM extra: installing that wheel and booting three EngineCores (a boot
     # is ~a minute, and test_vllm_graphs_on_gpu.py pays for graph capture) puts this closer to
     # inference-gpu-tests.yml, which caps at 45 for the same reason -- a wedged EngineCore hangs a test
-    # rather than failing it.
-    timeout-minutes: 45
+    # rather than failing it. Raised to 55 for tests/test_inkling_gpu.py[tiny]: about three minutes
+    # on an L4 for seven more engine boots.
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@v4
       - name: GPU sanity (driver present)
@@ -197,7 +198,11 @@ jobs:
           key: hf-engine-${{ hashFiles('tests/harness.py', 'tests/model_expectations.yaml') }}
           restore-keys: |
             hf-engine-
-      - name: Run GPU suite (the three small models on CUDA/bf16 + the vLLM backend; xl excluded)
+      - name: Run GPU suite (the three small models on CUDA/bf16 + the vLLM backend + tiny Inkling 2; xl excluded)
+        # tests/test_inkling_gpu.py[tiny] needs no weights download: tests/tiny_inkling.py builds a
+        # ~325 MB random checkpoint in Inkling-2-Mini's own NVFP4 / MXFP8 format from its config,
+        # tokenizer and safetensors header (a few MB from the Hub), so the looped trunk and the
+        # quantized expert kernels run here. The real checkpoint is the same file's [real] case (xl).
         env:
           # Provided as a repo/org secret. When absent, the suite warns (start + end) and skips
           # @pytest.mark.gated tests instead of failing (see tests/conftest.py).

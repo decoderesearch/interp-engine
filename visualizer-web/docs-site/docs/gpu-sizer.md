@@ -35,7 +35,7 @@ A model stored in bf16 can be narrowed two ways, and the page offers both. Under
 lists the **quantized exports** the Hub knows for it — `RedHatAI/...-FP8-dynamic`, an AWQ int4, an
 NVFP4 — as chips; click one and that repo is sized instead, from its own headers. Those schemes needed
 a calibration run, so they only exist as repos. Under the controls, **quantize on load** applies a
-scheme that needs none: `fp8` on the vLLM backends, `bnb-4bit` on either, `bnb-8bit` on eager. Each
+scheme that needs none: `fp8` on the vLLM backends, `bnb-4bit` and `bnb-8bit` on eager. Each
 is one argument to `load_model`, and the snippet carries it.
 
 **3. Read the GPU configs.** Rows are VRAM tiers, largest first, each naming every card on that

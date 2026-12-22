@@ -842,16 +842,18 @@ export const QUANTIZATIONS: Record<string, OnLoadQuantization> = {
     width: 1.0,
     backends: ["eager"],
     refusals: {
-      "*": "vLLM's in-flight bitsandbytes is 4-bit only; use quantization='bnb-4bit' or quantization='fp8' there",
+      "*": "vLLM 0.35 has no bitsandbytes method; use quantization='fp8' there, or the eager backend for bitsandbytes",
     },
     why: "LLM.int8 through bitsandbytes: the one 8-bit scheme with a backward pass",
   },
   "bnb-4bit": {
     name: "bnb-4bit",
     width: 0.5625,
-    backends: [...VLLM_BACKENDS, "eager"],
-    refusals: {},
-    why: "NF4 through bitsandbytes, on both backends, and with a backward pass on eager",
+    backends: ["eager"],
+    refusals: {
+      "*": "vLLM 0.35 has no bitsandbytes method; use quantization='fp8' there, or the eager backend for bitsandbytes",
+    },
+    why: "NF4 through bitsandbytes, with a backward pass (eager only: vLLM 0.35 dropped bitsandbytes)",
   },
 };
 

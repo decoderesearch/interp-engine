@@ -143,7 +143,7 @@ def load_model(
             fp8 weights with no kernel behind them. That is ``quantization``.
         quantization: An on-load scheme from :data:`interp_engine.memory.QUANTIZATIONS`, applied to
             a wider checkpoint as it loads, with no calibration step: ``"fp8"`` (vLLM only),
-            ``"bnb-4bit"`` (either backend) or ``"bnb-8bit"`` (eager only). Empty, the default,
+            ``"bnb-4bit"`` or ``"bnb-8bit"`` (eager only). Empty, the default,
             loads the checkpoint as stored -- which for a repo that already ships quantized is the
             right answer, since a quantizer cannot narrow what is already narrower. A scheme the
             chosen backend cannot apply is refused, naming the one to use instead. Other vLLM

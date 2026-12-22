@@ -7,6 +7,12 @@ two vocabularies, and there is nowhere else for them to live without a cycle.
 
 from __future__ import annotations
 
+import ctypes
+import os
+import threading
+from collections.abc import Iterable, Mapping
+from concurrent.futures import ThreadPoolExecutor
+
 import torch
 
 from interp_engine.address import Address, format_address, parse_address
@@ -116,25 +122,199 @@ def encode_tensor_payload(t: torch.Tensor) -> tuple[bytearray, tuple[int, ...], 
     Paying for that safety with a ``tobytes()`` would copy the payload twice, which at these sizes
     is not a rounding error: a vocab-sized lens read-out runs 125-500 MiB depending on vocab and
     dtype, and the second copy was measured at ~5.5 GB/s. So the buffer is allocated first and the
-    tensor is copied *into* it -- one device-to-host copy, landing directly in the object that goes
-    on the wire. ``bytearray`` rather than ``bytes`` is what makes that writable; both encode to a
-    msgpack ``bin`` and pickle in-band, so the wire format is byte-for-byte what it was. Owning the
-    bytes also settles the aliasing question a view raised, where a caller mutating its tensor during
-    the ``await`` before the send would have changed what left the process.
+    tensor is copied *into* it, landing in the object that goes on the wire. (A CUDA tensor stops on
+    the way in a reused pinned buffer, because a pageable device-to-host copy is the slow copy here;
+    see the section below.) ``bytearray`` rather than ``bytes`` is what makes the buffer writable;
+    both encode to a msgpack ``bin`` and pickle in-band, so the wire format is byte-for-byte what it
+    was. Owning the bytes also settles the aliasing question a view raised, where a caller mutating
+    its tensor during the ``await`` before the send would have changed what left the process.
 
     Handing vLLM a bare tensor or ndarray would be zero-copy, since its encoder stashes those in
     out-of-band frames -- but ``collective_rpc`` results are decoded untyped, and without the type
     information both come back as the raw ``[dtype, shape, buffer_index]`` triple instead of an array.
     Bytes are what survive that round trip, which is why this encodes by hand at all.
+
+    Encoding several tensors? :func:`encode_tensor_payloads` shares one device sync between them.
     """
-    src = t.detach()
-    shape = tuple(src.shape)
-    buf = bytearray(src.numel() * src.element_size())
-    if buf:
-        # frombuffer aliases `buf`, so `copy_` writes the payload in place. It also does the
-        # device-to-host move and any de-striding, which is why nothing is staged beforehand.
-        torch.frombuffer(buf, dtype=torch.uint8).view(src.dtype).reshape(shape).copy_(src)
-    return (buf, shape, str(src.dtype))
+    return encode_tensor_payloads([t])[0]
+
+
+# =============================================================================
+# The device-to-host copy
+#
+# Measured on an RTX 5090 for 32 bf16 tensors of [512, 2304] (75 MB), at the one torch thread a
+# vLLM worker runs with: the encoder took ~13.8 ms, and the device-to-host DMA was the small part of
+# it (~1.5 ms into pinned memory). The rest was the host: `bytearray(n)` zero-fills memory the
+# allocator has just mapped, so every 4 KiB page faults and is zeroed by the kernel (~7 ms on its
+# own), and the pageable copy then goes through the driver's own staging, single-threaded. So:
+#
+# - **No zero fill.** `PyByteArray_FromStringAndSize(NULL, n)` allocates without writing, and the
+#   copy below overwrites every byte before the buffer escapes. The page faults move into the copy.
+# - **Pinned staging, non-blocking.** Every tensor's DMA is issued into one reused pinned buffer
+#   before anything waits, then one event sync per device -- a batch pays one sync, not one each.
+# - **The host copy is split across a few threads.** torch releases the GIL in `copy_`, so the
+#   page faults of the fresh buffers are taken in parallel; a vLLM worker runs at one torch thread,
+#   which is why torch's own intra-op parallelism does not do this.
+#
+# Together: ~7.5 ms for the batch above, and ~35 ms instead of ~60 ms for one 311 MB tensor. What is
+# left is mostly faulting in fresh pages, which an owned buffer cannot avoid: glibc returns freed
+# large blocks to the kernel, so every payload starts from unmapped memory.
+#
+# The stage is capped (`IE_PAYLOAD_PINNED_MIB`), so a tensor larger than it -- a vocab-wide lens
+# read-out runs to hundreds of MB -- streams through in stage-sized pieces rather than pinning its
+# whole size once.
+# =============================================================================
+
+#: The largest pinned staging buffer this process keeps, in MiB. 0 turns staging off, which leaves
+#: the pageable copy straight into the owned buffer.
+PINNED_STAGING_MIB = int(os.environ.get("IE_PAYLOAD_PINNED_MIB", "128"))
+#: Host copies below this many bytes run inline: the thread hand-off costs more than it saves.
+_THREADED_MIN_BYTES = 1 << 20
+_HOST_CHUNK_BYTES = 1 << 20
+_HOST_COPY_THREADS = 4
+#: Each tensor starts at a multiple of this in the stage: a view must sit at a multiple of its element
+#: size, and the DMA engine is happier on a wide boundary anyway.
+_STAGE_ALIGN = 256
+
+
+def _aligned(n: int) -> int:
+    return -(-n // _STAGE_ALIGN) * _STAGE_ALIGN
+
+
+def _uninitialized_bytearray_factory():
+    try:
+        new = ctypes.pythonapi.PyByteArray_FromStringAndSize
+    except AttributeError:  # not CPython
+        return None
+    new.restype = ctypes.py_object
+    new.argtypes = [ctypes.c_void_p, ctypes.c_ssize_t]
+    return new
+
+
+_new_bytearray = _uninitialized_bytearray_factory()
+
+
+def _owned_buffer(n: int) -> bytearray:
+    """A ``bytearray`` of ``n`` bytes whose contents are garbage until the caller writes all of them."""
+    if _new_bytearray is None:
+        return bytearray(n)
+    return _new_bytearray(None, n)
+
+
+class _Staging:
+    """One pinned host buffer, grown on demand up to the cap and reused, and a small copy pool."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.buffer: torch.Tensor | None = None
+        self.pool: ThreadPoolExecutor | None = None
+
+    def get(self, nbytes: int) -> torch.Tensor:
+        """At least ``nbytes`` of pinned memory (never more than the cap). Grows in powers of two, so
+        a worker re-pins only a handful of times however its batch sizes wander."""
+        if self.buffer is None or self.buffer.numel() < nbytes:
+            size = min(1 << max((nbytes - 1).bit_length(), 20), max(PINNED_STAGING_MIB << 20, nbytes))
+            self.buffer = None  # release the old one before pinning the larger
+            self.buffer = torch.empty(size, dtype=torch.uint8, pin_memory=True)
+        return self.buffer
+
+    def copy_out(self, jobs: list[tuple[torch.Tensor, torch.Tensor]]) -> None:
+        """``dst.copy_(src)`` for each host pair, split across the pool when there is enough of it."""
+        total = sum(src.numel() for _, src in jobs)
+        if total < _THREADED_MIN_BYTES:
+            for dst, src in jobs:
+                dst.copy_(src)
+            return
+        pieces = [
+            (dst[i : i + _HOST_CHUNK_BYTES], src[i : i + _HOST_CHUNK_BYTES])
+            for dst, src in jobs
+            for i in range(0, src.numel(), _HOST_CHUNK_BYTES)
+        ]
+        if self.pool is None:
+            self.pool = ThreadPoolExecutor(_HOST_COPY_THREADS, thread_name_prefix="ie-payload-copy")
+        for f in [self.pool.submit(dst.copy_, src) for dst, src in pieces]:
+            f.result()
+
+
+_STAGING = _Staging()
+
+
+def _bytes_view(buf: bytearray, src: torch.Tensor) -> torch.Tensor:
+    return torch.frombuffer(buf, dtype=torch.uint8).view(src.dtype).reshape(src.shape)
+
+
+def encode_tensor_payloads(tensors: Iterable[torch.Tensor]) -> list[tuple[bytearray, tuple[int, ...], str]]:
+    """:func:`encode_tensor_payload` for each of ``tensors``, in order, sharing one sync per batch.
+
+    Every buffer is an owned ``bytearray``, fully written and independent of its tensor by the time
+    this returns: the CUDA copies are waited for here, so a caller may overwrite or free the sources
+    the moment it gets the payloads back. The bytes are exactly what the single encoder produces.
+    """
+    srcs = [t.detach() for t in tensors]
+    sizes = [src.numel() * src.element_size() for src in srcs]
+    out: list = [None] * len(srcs)
+    staged: list[tuple[torch.Tensor, int, int]] = []  # (destination bytes, offset into the stage, nbytes)
+    events: dict[torch.device, torch.cuda.Event] = {}
+    offset = 0
+
+    def flush(stage: torch.Tensor) -> None:
+        nonlocal offset
+        if staged:
+            for event in events.values():
+                event.synchronize()
+            _STAGING.copy_out([(dst, stage[o : o + n]) for dst, o, n in staged])
+        staged.clear()
+        events.clear()
+        offset = 0
+
+    def issue(stage: torch.Tensor, dst: torch.Tensor, src: torch.Tensor, nbytes: int) -> None:
+        nonlocal offset
+        stage[offset : offset + nbytes].view(src.dtype).view(src.shape).copy_(src, non_blocking=True)
+        staged.append((dst, offset, nbytes))
+        # Re-recorded after each copy, so the event per device marks the last copy issued to it.
+        events.setdefault(src.device, torch.cuda.Event()).record(torch.cuda.current_stream(src.device))
+        offset += _aligned(nbytes)
+
+    with _STAGING.lock:
+        # Sized once, before any copy is issued: growing it mid-batch would drop copies in flight.
+        want = min(
+            sum(_aligned(n) for src, n in zip(srcs, sizes, strict=True) if src.is_cuda), PINNED_STAGING_MIB << 20
+        )
+        stage = _STAGING.get(want) if want else None
+        for i, (src, nbytes) in enumerate(zip(srcs, sizes, strict=True)):
+            buf = _owned_buffer(nbytes)
+            out[i] = (buf, tuple(src.shape), str(src.dtype))
+            if nbytes == 0:
+                continue
+            if stage is None or not src.is_cuda:
+                # frombuffer aliases `buf`, so `copy_` writes the payload in place, de-striding as
+                # it goes. Synchronous: the pageable path waits for the device on its own.
+                _bytes_view(buf, src).copy_(src)
+                continue
+            dst = torch.frombuffer(buf, dtype=torch.uint8)
+            if nbytes <= stage.numel():
+                if offset + nbytes > stage.numel():
+                    flush(stage)
+                issue(stage, dst, src, nbytes)
+                continue
+            # Larger than the stage (a vocab-wide lens read-out): its bytes stream through in
+            # stage-sized pieces, each waited for before the next overwrites it.
+            flush(stage)
+            flat = src.contiguous().reshape(-1).view(torch.uint8)
+            step = stage.numel()
+            for lo in range(0, nbytes, step):
+                n = min(step, nbytes - lo)
+                issue(stage, dst[lo : lo + n], flat[lo : lo + n], n)
+                flush(stage)
+        if stage is not None:
+            flush(stage)
+    return out
+
+
+def encode_payload_dict(tensors: Mapping[str, torch.Tensor]) -> dict[str, tuple[bytearray, tuple[int, ...], str]]:
+    """``{key: encode_tensor_payload(t)}``, batched through :func:`encode_tensor_payloads`."""
+    keys = list(tensors)
+    return dict(zip(keys, encode_tensor_payloads(tensors[k] for k in keys), strict=True))
 
 
 def decode_tensor_payload(payload: tuple) -> torch.Tensor:

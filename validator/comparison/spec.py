@@ -317,6 +317,18 @@ _STREAM_ENGINES = {"eager", "vllm", "vllm-static", "tlens_v3"}
 # at a visit no earlier pass feeds (the prelude, the first pass, the coda) is refused by both sides.
 # No third-party engine loads the family.
 _LOOP_ENGINES = {"eager", "vllm", "vllm-static"}
+# The three MoE points past the router: which experts each token went to (`expert_indices`), with what
+# weight (`expert_weights`), and each picked expert's hidden neurons (`expert_act`). vLLM's fused
+# kernel returns none of them, so interp-engine rebuilds them at the MoE block, and these cells are the
+# check on that rebuild against eager, which reads them off transformers' own experts module.
+#
+# All three are per routing *slot*, and the two engines need not list a token's experts in the same
+# order, so they are not scored as captured: `aggregate._expert_dense` scatters each side onto the
+# experts either side used, keyed by its own `expert_indices`, before comparing. `expert_indices`
+# becomes a 0/1 mask, whose cosine is the fraction of (token, expert) choices the two share; the other
+# two become their values at those experts, so a token routed differently scores as a disagreement
+# rather than as two slots that happen to line up.
+_EXPERT_ENGINES = {"eager"} | _VLLM
 
 POINTS: dict[str, dict] = {
     "resid_post": {"engines": _EAGER | _VLLM | {"sglang"}, "kind": "vector"},
@@ -337,6 +349,9 @@ POINTS: dict[str, dict] = {
     "value": {"engines": {"eager"} | _VLLM, "kind": "per_head", "softmax_attention_only": True},
     "z": {"engines": {"eager"} | _VLLM, "kind": "per_head", "softmax_attention_only": True},
     "router_logits": {"engines": {"eager"} | _VLLM, "kind": "router"},
+    "expert_indices": {"engines": _EXPERT_ENGINES, "kind": "expert_slots"},
+    "expert_weights": {"engines": _EXPERT_ENGINES, "kind": "expert_slots"},
+    "expert_act": {"engines": _EXPERT_ENGINES, "kind": "expert_slots"},
     "embeddings": {"engines": {"eager", "vllm"}, "kind": "vector", "global": True},
     "final_norm": {"engines": {"eager", "vllm"}, "kind": "vector", "global": True},
     "attn_scores": {

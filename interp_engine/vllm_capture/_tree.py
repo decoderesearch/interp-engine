@@ -18,8 +18,9 @@ import torch
 from interp_engine import facts
 from interp_engine.address import parse_address
 from interp_engine.points import LOOP_MESSAGE_POINTS, mhc_coefficient_names, vllm_hookable
-from interp_engine.vllm_capture.loop import LOOP_TAP_NAMES, LoopVisit, layer_at, loop_model
+from interp_engine.vllm_capture.loop import LOOP_TAP_NAMES, LoopVisit, layer_at, loop_final_tap, loop_model
 from interp_engine.vllm_capture.loop_attn import INNER_TAP_NAMES
+from interp_engine.vllm_capture.moe_experts import EXPERT_POINTS
 
 # Which side of the module each point is read from, on *vLLM's* tree. Per-backend by nature: this
 # is where the fused engine differs from eager, since vLLM folds the residual add into the norm and
@@ -118,6 +119,11 @@ MHC_KERNEL_POINTS = frozenset(
     }
 )
 
+# The fourth mechanism: the MoE block's routing and per-expert neurons, rebuilt from the block's own
+# input by a pre-hook on the block (:mod:`interp_engine.vllm_capture.moe_experts`). No side either --
+# the tensors are not the block's input or output -- so a set of their own, like the mHC points.
+EXPERT_BLOCK_POINTS = frozenset(EXPERT_POINTS)
+
 # Every point the worker-hook capture path can serve, derived from the one table that declares it
 # (``points.VllmSupport.HOOKS``) rather than restated here. ``attn_probs`` is absent by that same
 # declaration: it is a RECOMPUTE point, not a module output, because fused paged attention never
@@ -146,6 +152,13 @@ _EMBED_ATTRS = facts.EMBED_ATTRS
 # one, so it stays refused, and the lens is the supported way to logits.
 _GLOBAL_POINTS = frozenset({"embeddings", "final_norm"})
 
+#: The two halves of an MoE top-k: captured, never written (see ``STEERABLE_POINTS``).
+ROUTING_DECISION_POINTS = frozenset({"expert_indices", "expert_weights"})
+
+#: The two halves of the experts' first GEMM, before the activation: captured, never written. A steer of
+#: an expert's neurons is a steer of ``expert_act``, which they feed.
+EXPERT_PRE_ACTIVATION_POINTS = frozenset({"expert_gate", "expert_up"})
+
 # Every point a steer may *name* on this backend: capture's set minus two exclusions, each for its
 # own kind of reason, because a caller told "not steerable" needs to know which.
 #
@@ -161,7 +174,17 @@ _GLOBAL_POINTS = frozenset({"embeddings", "final_norm"})
 # kernel whose two halves compose. Those are facts about a *model*, unknowable from a point name, so
 # they are refused at registration on the worker instead
 # (`requests._refuse_unreachable_resid_mid_steer`, `mhc.steer_unavailable_reason`).
-STEERABLE_POINTS = HOOK_CAPTURE_POINTS - mhc_coefficient_names() - _GLOBAL_POINTS
+STEERABLE_POINTS = (
+    HOOK_CAPTURE_POINTS
+    - mhc_coefficient_names()
+    - _GLOBAL_POINTS
+    - ROUTING_DECISION_POINTS
+    - EXPERT_PRE_ACTIVATION_POINTS
+)
+
+# The router's decision -- which experts, at what weight -- is taken inside the fused kernel, after
+# any hook could edit it; what a steer *can* reach at an MoE block is one expert's neurons
+# (`expert_act`, written through the down projection: `requests._mk_expert_write_hooks`).
 
 
 def _worker_model(worker: object) -> torch.nn.Module:
@@ -392,9 +415,13 @@ def _resolve_global_module(model: torch.nn.Module, name: str) -> torch.nn.Module
     rather than one rank's partial. ``final_norm`` runs over every position inside the model's
     forward, before the sampler gathers anything, so it is a full ``[tokens, d_model]`` capture and
     not just the rows being decoded.
+
+    On a looped trunk (Inkling 2) the final norm is never called as a module: the last visit's fused
+    mix reads its weight, so a hook on it never fires. ``final_norm`` is the loop's final tap there,
+    called with the same vector, which is what lm_head reads.
     """
     if name == "final_norm":
-        return _worker_final_norm(model)
+        return loop_final_tap(model) or _worker_final_norm(model)
     if name == "embeddings":
         return _worker_embeddings(model)
     raise ValueError(f"{name!r} is not a trunk-level point; expected one of {sorted(_GLOBAL_POINTS)}")
