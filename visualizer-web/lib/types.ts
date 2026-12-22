@@ -170,7 +170,13 @@ export interface GraphNode {
   y: number;
 }
 
-export type EdgeKind = "spine" | "branch" | "merge";
+/**
+ * `rail` and `message` are held states rather than steps: a saved block state, and
+ * the previous loop pass's states, each drawn as a line running under the spine for
+ * as long as something can still read it. A `tap` is one such read.
+ */
+export type EdgeKind =
+  "spine" | "branch" | "merge" | "rail" | "message" | "tap";
 
 export interface GraphEdge {
   id: string;
@@ -183,6 +189,24 @@ export interface GraphEdge {
   dimmed: boolean;
 }
 
+/**
+ * Where one visit's residual comes from and what else it can read. On an ordinary
+ * trunk that is the visit before and nothing, which is when a band carries none.
+ */
+export interface ResidualWiring {
+  /**
+   * The visit starts a block: it saves its input for later layers to read and
+   * restarts the running sum from its own attention output.
+   */
+  blockStart: boolean;
+  /** The visit whose `resid_post` this one's `resid_pre` is, or null for the embeddings. */
+  residFrom: number | null;
+  /** Visits whose `resid_pre` is a saved block state when this one begins. */
+  saved: number[];
+  /** What the loop messages are mixed from, on a pass after the first. */
+  previousPass: { saved: number[]; last: number } | null;
+}
+
 export interface LayerBand {
   /** The layer index interp-engine addresses: on a looped trunk, the visit. */
   index: number;
@@ -191,6 +215,8 @@ export interface LayerBand {
    * loop it is (`pass` is null outside the looped core, which runs once).
    */
   loop?: { layer: number; pass: number | null };
+  /** Set where the residual is not one running sum: block residuals, or a loop. */
+  wiring?: ResidualWiring;
   kind: LayerKind;
   isMoe: boolean;
   x: number;

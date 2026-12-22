@@ -30,6 +30,7 @@ import { Scrubber } from "@/components/diagram/Scrubber";
 import { PLACEHOLDER_HF_ID } from "@/data/snippets";
 import type { VisualizerState } from "@/lib/state";
 import type {
+  EdgeKind,
   EngineId,
   Graph,
   GraphNode,
@@ -46,6 +47,21 @@ const EDGE_STROKE: Record<Role, string> = {
   global: "stroke-role-global",
 };
 
+const EDGE_WIDTH: Record<EdgeKind, number> = {
+  spine: 2.25,
+  branch: 1.5,
+  merge: 1.5,
+  rail: 1.25,
+  message: 1.5,
+  tap: 1.25,
+};
+
+/** Held states are broken lines: they are kept, not added to. The legend has both. */
+const EDGE_DASH: Partial<Record<EdgeKind, string>> = {
+  rail: "6 3",
+  message: "0.5 4",
+};
+
 const KIND_LABEL: Record<LayerBand["kind"], string | null> = {
   full_attention: null,
   sliding_attention: "sliding",
@@ -59,7 +75,12 @@ function bandDetail(band: LayerBand): string {
       ? `layer ${band.loop.layer}`
       : `layer ${band.loop.layer}, pass ${band.loop.pass}`
     : null;
-  return [loop, KIND_LABEL[band.kind], band.isMoe ? "moe" : null]
+  return [
+    loop,
+    band.wiring?.blockStart ? "block start" : null,
+    KIND_LABEL[band.kind],
+    band.isMoe ? "moe" : null,
+  ]
     .filter(Boolean)
     .join(" · ");
 }
@@ -455,7 +476,8 @@ export function FlowDiagram({
                   key={edge.id}
                   d={edge.path}
                   className={EDGE_STROKE[edge.role]}
-                  strokeWidth={edge.kind === "spine" ? 2.25 : 1.5}
+                  strokeWidth={EDGE_WIDTH[edge.kind]}
+                  strokeDasharray={EDGE_DASH[edge.kind]}
                   opacity={
                     edge.dimmed ? 0.14 : edge.kind === "spine" ? 0.5 : 0.42
                   }
@@ -621,8 +643,7 @@ function ActivePopover({
     setCardHeight(cardRef.current?.offsetHeight ?? 0);
   }, [node.id, traits, engineId, narrow]);
 
-  const isMoe =
-    graph.layers.find((band) => band.index === node.layer)?.isMoe ?? false;
+  const band = graph.layers.find(({ index }) => index === node.layer);
 
   // Read during render rather than tracked: this component only exists after a
   // pointer event, so it never renders on the server, and the resize that would
@@ -686,7 +707,8 @@ function ActivePopover({
         <HookPopover
           node={node}
           traits={traits}
-          isMoe={isMoe}
+          isMoe={band?.isMoe ?? false}
+          wiring={band?.wiring}
           engineId={engineId}
           hfId={hfId ?? PLACEHOLDER_HF_ID}
           narrow={narrow}

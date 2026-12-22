@@ -820,6 +820,26 @@ uses above the spine and `router_logits` uses below it. That row is claimed in `
 assumed: every hyper-connection family so far also runs latent attention, which leaves the row above the
 spine otherwise empty, and a glyph on an unclaimed row would land on the spine itself.
 
+### A residual that is not one line
+
+The spine is drawn unbroken because on almost every family the residual is one running sum. Under
+**block residuals** and a **looped core** it is not, and a continuous line there says that `resid_post`
+holds everything before it, which is exactly the mistake a reader would make when choosing where to put
+an SAE. So on those traits the spine breaks where the sum does:
+
+- At a **block start** the line stops at `resid_pre` and begins again from attention's output. The band
+  says `block start`.
+- What the block start saved runs on under the spine as a dashed **rail**, one per saved state, and every
+  sublayer that mixes them has a short **tap** across the ones it reads. The final norm has one too.
+- At the start of a **later loop pass** the line comes back up from the rail holding the state before the
+  loop. The previous pass's states run under the others, dotted, and only the message points tap them.
+
+`residualWiring` in `lib/buildGraph.ts` is the one statement of who reads what, in the order the forward
+pass sets it up. The rails, the band labels and the formulas in the cards all read it off the layer's
+band, so the drawing and the derivation cannot disagree. The stack is always four blocks, which is Inkling
+2 Mini's own proportion, and the trait holds the slider at eight layers or more: below that a block is one
+layer and the sum never accumulates anything.
+
 ### Traits that move nothing
 
 Fused QKV, attention sinks, logit softcapping, residual multipliers and shared experts rewrite the

@@ -13,7 +13,7 @@
 
 import { ALL_POINTS, pointSpec } from "@/data/points";
 import { trait as traitSpec } from "@/data/traits";
-import type { PointName, Trait, TraitId } from "@/lib/types";
+import type { PointName, ResidualWiring, Trait, TraitId } from "@/lib/types";
 
 export interface Formula {
   expr: string;
@@ -27,6 +27,16 @@ export interface FormulaContext {
   stream: number | null;
   /** Whether this layer's MLP is a sparse block. */
   isMoe: boolean;
+  /** This layer's residual wiring, where it is not one running sum. */
+  wiring?: ResidualWiring;
+}
+
+/** What a block-residual mix reads: the saved states, then the block's running sum. */
+function blockMix(ctx: FormulaContext, sum: string, name = "block_mix") {
+  const saved = ctx.wiring?.saved.map((from) => `resid_pre.${from}`) ?? [
+    "saved states",
+  ];
+  return `${name}(${[...saved, sum].join(", ")})`;
 }
 
 export function formulaFor(
@@ -43,14 +53,42 @@ export function formulaFor(
         note: "The embedding module's own output. Gemma scales it by √d_model afterwards, inside the block.",
       };
 
-    case "resid_pre":
-      if (layer === 0) return { expr: "resid_pre.0 = embeddings" };
+    case "resid_pre": {
+      const starts = ctx.wiring?.blockStart
+        ? "This layer starts a block: the tensor is saved for every later sublayer to read, and is not added into this layer's resid_post."
+        : null;
+      if (layer === 0)
+        return {
+          expr: "resid_pre.0 = embeddings",
+          note: starts ?? undefined,
+        };
+      const from = ctx.wiring?.residFrom ?? (layer ?? 1) - 1;
+      if (from !== (layer ?? 1) - 1)
+        return {
+          expr: `resid_pre.${layer} = resid_post.${from}`,
+          note: `A new loop pass goes back to the state before the loop, not to resid_post.${(layer ?? 1) - 1}. The pass before reaches this one only through its messages.${starts ? ` ${starts}` : ""}`,
+        };
+      if (starts)
+        return {
+          expr: `resid_pre.${layer} = resid_post.${from}`,
+          note: starts,
+        };
       return {
         expr: `resid_pre.${layer} = resid_post.${(layer ?? 1) - 1}`,
         note: "The same tensor under two names: one block's output is the next one's input.",
       };
+    }
 
     case "attn_in":
+      // Layer 0 has nothing saved to mix, and the model gives it no mix to run.
+      if (has("block_attn_residuals") && layer !== 0)
+        return {
+          expr:
+            has("looped_core") && ctx.wiring?.previousPass
+              ? `attn_in = input_layernorm(gate_q(${blockMix(ctx, "resid_pre")}, q_message))`
+              : `attn_in = input_layernorm(${blockMix(ctx, "resid_pre")})`,
+          note: "block_mix is a learned, attention-weighted average of the saved block states and the running sum. Where the layer has separate query, key and value inputs, this is the query's.",
+        };
       return {
         expr: "attn_in = input_layernorm(resid_pre)",
         note: "The norm's own scale is an intermediate of its arithmetic, not a boundary, so it is not a point.",
@@ -161,7 +199,9 @@ export function formulaFor(
             expr: "mlp_in = pre_mlp_norm(resid_pre)",
             note: "A parallel block feeds the MLP the layer input, not a mid-residual — there is no resid_mid to norm.",
           }
-        : { expr: "mlp_in = pre_mlp_norm(resid_mid)" };
+        : has("block_attn_residuals")
+          ? mlpInFromBlocks(ctx)
+          : { expr: "mlp_in = pre_mlp_norm(resid_mid)" };
 
     case "mlp_pre":
       return has("gated_mlp")
@@ -243,6 +283,16 @@ export function formulaFor(
           };
 
     case "resid_post":
+      if (ctx.wiring?.blockStart)
+        return {
+          expr: "resid_post = attn_out_post + mlp_out_post",
+          note: "This layer starts a block, so the running sum restarts here and resid_pre is not in it. Later layers still read resid_pre, from the saved block states.",
+        };
+      if (has("block_attn_residuals"))
+        return {
+          expr: "resid_post = resid_pre + attn_out_post + mlp_out_post",
+          note: "Only what this block has added so far. Earlier blocks are not in it: later layers read those from the saved block states.",
+        };
       return {
         expr: has("parallel_attn_mlp")
           ? "resid_post = resid_pre + attn_out_post + mlp_out_post"
@@ -253,7 +303,12 @@ export function formulaFor(
       };
 
     case "final_norm":
-      return { expr: "final_norm = norm(resid_post of the last layer)" };
+      return has("block_attn_residuals")
+        ? {
+            expr: "final_norm = norm(block_mix(saved states, resid_post of the last layer))",
+            note: "The last resid_post is only the last block's sum, so the unembed reads one more learned mix over every block.",
+          }
+        : { expr: "final_norm = norm(resid_post of the last layer)" };
 
     case "lm_head":
       return {
@@ -269,10 +324,15 @@ export function formulaFor(
     case "v_in": {
       const role = point[0];
       return {
-        expr: has("looped_core")
-          ? `${point} = norm(block_mix_${role}(earlier blocks) + gate_${role}(${role}_message))`
-          : `${point} = norm(block_mix_${role}(earlier blocks))`,
-        note: "A sliding-window layer has one attention input, so all three are the same tensor there.",
+        expr:
+          layer === 0
+            ? `${point} = norm(resid_pre)`
+            : ctx.wiring?.previousPass
+              ? `${point} = norm(gate_${role}(${blockMix(ctx, "resid_pre", `block_mix_${role}`)}, ${role}_message))`
+              : `${point} = norm(${blockMix(ctx, "resid_pre", `block_mix_${role}`)})`,
+        note: ctx.wiring?.previousPass
+          ? "A sliding-window layer has one mix for all three, so they differ there only by their messages."
+          : "A sliding-window layer has one attention input, so all three are the same tensor there.",
       };
     }
 
@@ -281,7 +341,14 @@ export function formulaFor(
     case "v_message":
     case "mlp_message":
       return {
-        expr: `${point} = block_mix(the previous pass's block states)`,
+        expr: ctx.wiring?.previousPass
+          ? `${point} = message_mix(${[
+              ...ctx.wiring.previousPass.saved.map(
+                (from) => `resid_pre.${from}`,
+              ),
+              `resid_post.${ctx.wiring.previousPass.last}`,
+            ].join(", ")})`
+          : `${point} = message_mix(the previous pass's states)`,
         note: "Taken before the learned gate. The first pass has no previous one, so it has no message.",
       };
 
@@ -365,6 +432,16 @@ export function formulaChanges(
 const TRAIT_IMPACTS: Partial<
   Record<TraitId, Partial<Record<PointName, string>>>
 > = {
+  block_attn_residuals: {
+    attn_in:
+      "Attention reads a learned mix of the saved block states and the running sum, not the running sum alone.",
+    mlp_in:
+      "The MLP reads the same kind of mix, taken again after attention has written.",
+    resid_post:
+      "The running sum restarts at every block start, so this holds the current block's additions and not the whole residual.",
+    final_norm:
+      "The last block's sum is only one of the states the output reads, so a final mix runs before the norm.",
+  },
   gqa: {
     k_norm_in:
       "The key projection is n_kv_heads wide rather than n_heads, so this is narrower than the queries it will be scored against.",
@@ -475,6 +552,24 @@ export function traitImpacts(
   }
 
   return [...impacts].map(([id, text]) => ({ trait: traitSpec(id), text }));
+}
+
+/** The MLP's mix reads the sum attention has just written to, block start or not. */
+function mlpInFromBlocks(ctx: FormulaContext): Formula {
+  const { wiring, layer } = ctx;
+  const saved = wiring?.blockStart
+    ? { ...ctx, wiring: { ...wiring, saved: [...wiring.saved, layer ?? 0] } }
+    : ctx;
+  const mix = blockMix(
+    saved,
+    wiring?.blockStart ? "attn_out_post" : "resid_pre + attn_out_post",
+  );
+  return {
+    expr: wiring?.previousPass
+      ? `mlp_in = pre_mlp_norm(gate_mlp(${mix}, mlp_message))`
+      : `mlp_in = pre_mlp_norm(${mix})`,
+    note: "block_mix is a learned, attention-weighted average of the saved block states and the running sum.",
+  };
 }
 
 function render(point: PointName, traits: Set<TraitId>): string {

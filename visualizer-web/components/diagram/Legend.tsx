@@ -13,10 +13,18 @@ const ROLES = [
 interface Props {
   /** Adds the red ring, which only means anything with two diagrams up. */
   comparing?: boolean;
+  /** The two held-state lines, named only where the diagram draws them. */
+  savedStates?: boolean;
+  messages?: boolean;
   className?: string;
 }
 
-export function Legend({ comparing = false, className }: Props) {
+export function Legend({
+  comparing = false,
+  savedStates = false,
+  messages = false,
+  className,
+}: Props) {
   return (
     // Two columns, three from `lg`, which is exactly where the sidebar stops
     // being a sheet over the diagram and becomes a 320px column beside it.
@@ -35,6 +43,17 @@ export function Legend({ comparing = false, className }: Props) {
         </Row>
       ))}
 
+      {savedStates && (
+        <Row label="Saved block state" className="col-span-2 lg:col-span-3">
+          <Line dash="4 2" />
+        </Row>
+      )}
+      {messages && (
+        <Row label="Previous loop pass" className="col-span-2 lg:col-span-3">
+          <Line dash="0.5 3" />
+        </Row>
+      )}
+
       {/* Spans the row it lands on: it is twice the length of any other label,
           and left in one cell it wraps to two lines while its neighbours sit
           on one. */}
@@ -46,6 +65,20 @@ export function Legend({ comparing = false, className }: Props) {
         </Row>
       )}
     </div>
+  );
+}
+
+function Line({ dash }: { dash: string }) {
+  return (
+    <svg width={14} height={4} aria-hidden>
+      <path
+        d="M 1 2 H 13"
+        className="stroke-role-resid"
+        strokeWidth={1.5}
+        strokeLinecap="round"
+        strokeDasharray={dash}
+      />
+    </svg>
   );
 }
 

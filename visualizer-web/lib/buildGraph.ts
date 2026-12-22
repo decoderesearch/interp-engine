@@ -26,6 +26,7 @@ import type {
   LayerKind,
   PointName,
   PointSpec,
+  ResidualWiring,
   Role,
   TraitId,
 } from "@/lib/types";
@@ -34,9 +35,12 @@ import {
   PAD_X,
   curvePath,
   linePath,
+  railOffset,
+  railPath,
   rowMetrics,
   spacing,
   streamGap,
+  tapPath,
 } from "@/lib/layout";
 import type { RowMetrics } from "@/lib/layout";
 
@@ -300,6 +304,7 @@ export function buildGraph({
   let previousExits: GraphNode[] = [embed];
 
   const visits = visitPlan(dims, traits);
+  const wiring = residualWiring(dims, traits, visits);
   for (const [layer, visit] of visits.entries()) {
     const physical = visit.layer;
     const built = buildLayer(ctx, {
@@ -309,18 +314,23 @@ export function buildGraph({
       kind: kinds[physical],
       isMoe: moe[physical],
       parallel: plan.parallel,
+      blockStart: wiring?.[layer].blockStart ?? false,
       x0: x,
     });
 
     nodes.push(...built.nodes);
     edges.push(...built.edges);
-    edges.push(...joinLayers(previousExits, built.entries));
+    // A later loop pass does not continue from the layer drawn before it. Its input
+    // comes back up from a rail instead: see `heldStates`.
+    if (!wiring || layer === 0 || wiring[layer].residFrom === layer - 1)
+      edges.push(...joinLayers(previousExits, built.entries));
 
     bands.push({
       index: layer,
       kind: kinds[physical],
       isMoe: moe[physical],
       ...(traits.has("looped_core") ? { loop: visit } : {}),
+      ...(wiring ? { wiring: wiring[layer] } : {}),
       x,
       width: built.width,
     });
@@ -336,6 +346,7 @@ export function buildGraph({
   const head = makeNode(ctx, "lm_head", null, x, 0, null);
   nodes.push(head);
   edges.push(edge(finalNorm, head, "spine"));
+  if (wiring) edges.push(...heldStates(nodes, wiring, spineY, compact));
   x += COL_W;
 
   return {
@@ -439,6 +450,8 @@ interface LayerPlan {
   /** Whether *this* side runs a sparse block here. */
   isMoe: boolean;
   parallel: boolean;
+  /** The running sum restarts here, so `resid_pre` is not carried through. */
+  blockStart: boolean;
   x0: number;
 }
 
@@ -562,10 +575,14 @@ function buildLayer(ctx: Ctx, plan: LayerPlan): BuiltLayer {
   }
 
   const edges: GraphEdge[] = [];
-  for (const [from, to] of resolveLinks(
-    new Set(byPoint.keys()),
-    ctx.successors,
-  )) {
+  // At a block start nothing carries `resid_pre` past attention: the sum begins again
+  // from attention's output, and later readers get `resid_pre` off its rail.
+  const successors = plan.blockStart
+    ? { ...ctx.successors, resid_pre: ["resid_streams"] }
+    : ctx.successors;
+  for (const [from, to] of resolveLinks(new Set(byPoint.keys()), successors)) {
+    const restarts =
+      plan.blockStart && isTrunk(to) && pointSpec(from)?.role === "attn";
     const kindOf: GraphEdge["kind"] =
       isTrunk(from) && isTrunk(to) ? "spine" : isTrunk(to) ? "merge" : "branch";
     for (const source of byPoint.get(from) ?? []) {
@@ -577,7 +594,14 @@ function buildLayer(ctx: Ctx, plan: LayerPlan): BuiltLayer {
         ) {
           continue;
         }
-        edges.push(edge(source, target, kindOf));
+        edges.push(
+          restarts
+            ? {
+                ...edge(source, target, "spine"),
+                path: railPath(source.x, source.y, target.x, target.y),
+              }
+            : edge(source, target, kindOf),
+        );
       }
     }
   }
@@ -673,6 +697,196 @@ function edge(
       : curvePath(from.x, from.y, to.x, to.y),
     dimmed: Boolean(from.refusal || to.refusal),
   };
+}
+
+// --- held states ------------------------------------------------------------
+
+/**
+ * The rails under the spine, and everything that reads them.
+ *
+ * With block residuals or a loop, a layer reads tensors from further back than the
+ * layer before it. An edge per read would be hundreds of long arcs, so each held
+ * state is one line instead, running from where it is formed to its last reader, and
+ * a read is a short tap across the lines it mixes. Which lines a tap crosses is the
+ * claim being made, so it is exactly the list the forward pass has at that moment.
+ */
+function heldStates(
+  nodes: GraphNode[],
+  wiring: ResidualWiring[],
+  spineY: number,
+  compact: boolean,
+): GraphEdge[] {
+  const out: GraphEdge[] = [];
+  const at = (point: PointName, layer: number | null) =>
+    nodes.filter((node) => node.point === point && node.layer === layer);
+  /** The first of `groups` that is drawn, for a reader that may be merged away. */
+  const firstDrawn = (layer: number, ...groups: PointName[][]) =>
+    groups
+      .map((group) => group.flatMap((point) => at(point, layer)))
+      .find((found) => found.length > 0) ?? [];
+  const y = (slot: number) => spineY + railOffset(slot, compact);
+
+  const last = wiring.length - 1;
+  const finalNorm = at("final_norm", null)[0];
+  const restarts = wiring.flatMap((w, layer) =>
+    layer > 0 && w.residFrom !== layer - 1 ? [layer] : [],
+  );
+  // Where the loop begins: the first visit fed by what every later pass goes back to.
+  const loopStart = restarts.length
+    ? wiring.findIndex((w) => w.residFrom === wiring[restarts[0]].residFrom)
+    : null;
+
+  // A state's slot is its position in the saved list, which never changes while it
+  // is on it. The state before the loop needs a rail even where nothing saves blocks.
+  const atEnd = savedAfter(wiring, last);
+  const slots = new Map<number, number>();
+  for (let layer = 0; layer <= last; layer += 1)
+    savedAfter(wiring, layer).forEach((state, slot) => slots.set(state, slot));
+  if (loopStart !== null && !slots.has(loopStart)) slots.set(loopStart, 0);
+  const messageSlot = Math.max(-1, ...slots.values()) + 1.5;
+
+  const rail = (
+    kind: "rail" | "message",
+    from: GraphNode,
+    to: GraphNode,
+    x2: number,
+    path = "",
+    y2 = 0,
+  ): GraphEdge => ({
+    id: `${kind}:${from.id}->${to.id}`,
+    from: from.id,
+    to: to.id,
+    kind,
+    role: "resid",
+    path: path || railPath(from.x, from.y, x2, y2),
+    dimmed: false,
+  });
+  const tapX = (reader: GraphNode) => reader.x - COL_W * 0.6;
+
+  const tap = (reader: GraphNode, from: string, first: number, end: number) => {
+    // Nudged past the outer rails, so a tap on a single rail is still a visible tick.
+    out.push({
+      id: `tap:${from}->${reader.id}`,
+      from,
+      to: reader.id,
+      kind: "tap",
+      role: reader.role,
+      path: tapPath(tapX(reader), y(first) - 2, y(end) + 2, reader.x, reader.y),
+      dimmed: Boolean(reader.refusal),
+    });
+  };
+
+  // Block states, each from the layer that saved it to the last one that has it.
+  for (const [state, slot] of slots) {
+    let until = state;
+    for (let layer = state; layer <= last; layer += 1)
+      if (savedAfter(wiring, layer).includes(state)) until = layer;
+    if (state === loopStart) until = Math.max(until, restarts.at(-1)!);
+    const reader =
+      state !== loopStart || savedAfter(wiring, until).includes(state)
+        ? atEnd.includes(state)
+          ? finalNorm
+          : firstDrawn(until, ["mlp_in"])[0]
+        : at("resid_pre", until)[0];
+    if (!reader) continue;
+    // A state the next pass's messages read runs on to where that pass takes it over.
+    const heir = wiring.find((w) => w.previousPass?.saved.includes(state));
+    const end = heir
+      ? at("resid_post", heir.previousPass!.last)[0].x
+      : tapX(reader);
+    for (const from of at("resid_pre", state))
+      out.push(rail("rail", from, reader, end, "", y(slot)));
+  }
+
+  if (finalNorm && atEnd.length > 0)
+    tap(finalNorm, `resid_pre.${atEnd[0]}`, 0, atEnd.length - 1);
+
+  wiring.forEach((w, layer) => {
+    const saved = (states: number[], reader: GraphNode) => {
+      if (states.length === 0) return;
+      tap(reader, `resid_pre.${states[0]}`, 0, states.length - 1);
+    };
+    for (const reader of firstDrawn(
+      layer,
+      ["attn_in"],
+      ["q_in", "k_in", "v_in"],
+    ))
+      saved(w.saved, reader);
+    for (const reader of at("mlp_in", layer))
+      saved(savedAfter(wiring, layer), reader);
+
+    // A later pass comes back up from the state before the loop.
+    if (restarts.includes(layer) && loopStart !== null) {
+      const slot = slots.get(loopStart) ?? 0;
+      for (const target of at("resid_pre", layer)) {
+        const from = at("resid_pre", loopStart)[0];
+        out.push({
+          ...edge(from, target, "spine"),
+          path: curvePath(target.x - COL_W, y(slot), target.x, target.y),
+        });
+      }
+    }
+
+    if (!w.previousPass) return;
+    const { previousPass } = w;
+    const count = previousPass.saved.length + 1;
+    const readers = [
+      "q_message",
+      "k_message",
+      "v_message",
+      "mlp_message",
+    ].flatMap((point) => at(point, layer));
+    for (const reader of readers)
+      tap(
+        reader,
+        `resid_post.${previousPass.last}`,
+        messageSlot,
+        messageSlot + count - 1,
+      );
+
+    // The rails those messages are read from, once per pass.
+    if (!restarts.includes(layer)) return;
+    let passEnd = layer;
+    while (wiring[passEnd + 1]?.previousPass?.last === previousPass.last)
+      passEnd += 1;
+    const until = at("mlp_message", passEnd)[0];
+    if (!until) return;
+    previousPass.saved.forEach((state, i) => {
+      // Already on a rail: it steps down from there as the pass that saved it ends.
+      const from = at("resid_pre", state)[0];
+      const x = at("resid_post", previousPass.last)[0].x;
+      const path = railPath(
+        x,
+        y(slots.get(state) ?? 0),
+        tapX(until),
+        y(messageSlot + i),
+      );
+      out.push(rail("message", from, until, 0, path));
+    });
+    for (const from of at("resid_post", previousPass.last))
+      out.push(
+        rail(
+          "message",
+          from,
+          until,
+          tapX(until),
+          "",
+          y(messageSlot + count - 1),
+        ),
+      );
+  });
+
+  return out;
+}
+
+/** The saved list once `layer`'s attention has run, which is what its MLP reads. */
+function savedAfter(wiring: ResidualWiring[], layer: number): number[] {
+  const { saved, blockStart, residFrom } = wiring[layer];
+  if (!blockStart) return saved;
+  // Every pass saves the same state at the loop's start, so it is one state, named
+  // for the first visit that saved it.
+  const state = wiring.findIndex((w) => w.residFrom === residFrom);
+  return [...saved, state];
 }
 
 // --- trait gating -----------------------------------------------------------
@@ -832,7 +1046,7 @@ function visitPlan(
   if (!traits.has("looped_core") || n < 3) {
     return Array.from({ length: n }, (_, layer) => ({ layer, pass: null }));
   }
-  const edge = Math.max(1, Math.floor(n / 4));
+  const edge = quarter(dims);
   const out: { layer: number; pass: number | null }[] = [];
   for (let layer = 0; layer < edge; layer += 1) out.push({ layer, pass: null });
   for (let pass = 0; pass < LOOP_PASSES; pass += 1) {
@@ -841,6 +1055,72 @@ function visitPlan(
   }
   for (let layer = n - edge; layer < n; layer += 1)
     out.push({ layer, pass: null });
+  return out;
+}
+
+/** A quarter of the stack: a block, and the run of layers either side of the loop. */
+function quarter(dims: Dimensions): number {
+  return Math.max(1, Math.floor(dims.layers / 4));
+}
+
+/**
+ * The layers that start a block, under `block_attn_residuals`.
+ *
+ * Four blocks, which is Inkling 2 Mini at any depth the slider reaches: its 24 layers
+ * start one every six, so the loop core opens on a block start, holds a second one
+ * halfway through, and hands over to the coda on a fourth. `minLayers` keeps the stack
+ * at eight or more, below which a block is a single layer and nothing accumulates.
+ */
+function blockStarts(dims: Dimensions): Set<number> {
+  const edge = quarter(dims);
+  const core = dims.layers - 2 * edge;
+  return new Set([
+    0,
+    edge,
+    edge + Math.floor(core / 2),
+    Math.max(0, dims.layers - edge),
+  ]);
+}
+
+/**
+ * Each visit's inputs from further back than the visit before it, in the order the
+ * forward pass sets them up (transformers' `Inkling2LoopTextModel.forward`). Null where
+ * the residual is one running sum and there is nothing to say.
+ */
+function residualWiring(
+  dims: Dimensions,
+  traits: Set<TraitId>,
+  visits: { layer: number; pass: number | null }[],
+): ResidualWiring[] | null {
+  const blocks = traits.has("block_attn_residuals");
+  if (!blocks && !traits.has("looped_core")) return null;
+  const starts = blocks ? blockStarts(dims) : new Set<number>();
+
+  const out: ResidualWiring[] = [];
+  let previousPass: ResidualWiring["previousPass"] = null;
+  let loopStart: number | null = null;
+  visits.forEach((visit, layer) => {
+    const before = visits[layer - 1];
+    let residFrom = layer === 0 ? null : layer - 1;
+    let saved = layer === 0 ? [] : savedAfter(out, layer - 1);
+    if (visit.pass === null) previousPass = null;
+    else if (visit.pass === 0) loopStart ??= layer;
+    else if (visit.pass !== before.pass && loopStart !== null) {
+      // The pass before leaves only what it built since the loop began, and leaves it
+      // to the messages. Its first save is the state every pass starts from, skipped.
+      const entry = out[loopStart];
+      const inherited = entry.saved.length + (entry.blockStart ? 1 : 0);
+      previousPass = { saved: saved.slice(inherited), last: layer - 1 };
+      residFrom = entry.residFrom;
+      saved = entry.saved;
+    }
+    out.push({
+      blockStart: starts.has(visit.layer),
+      residFrom,
+      saved,
+      previousPass,
+    });
+  });
   return out;
 }
 

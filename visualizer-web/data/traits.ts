@@ -229,8 +229,10 @@ export const TRAITS: Trait[] = [
     label: "Block residuals",
     group: "residual",
     description:
-      "Each sublayer reads a learned, attention-weighted mix of earlier block outputs instead of the running sum, and a full-attention layer forms its query, key and value inputs from separate mixes (q_in, k_in, v_in). The MLP reads such a mix too, so no tensor between the sublayers is resid_mid.",
+      "The stack is cut into blocks. The layer that starts one saves the residual it received and restarts the running sum from its own attention output, so resid_post holds only what the current block has added. Every sublayer then reads a learned, attention-weighted mix of the saved states and that sum, and a full-attention layer forms its query, key and value inputs from separate mixes (q_in, k_in, v_in). The MLP reads such a mix too, so no tensor between the sublayers is resid_mid.",
     exampleModels: ["thinkingmachines/Inkling-2-Mini"],
+    // Four blocks of two: one layer to start a block and one to add to it.
+    minLayers: 8,
     conflicts: ["parallel_attn_mlp"],
   },
   {
@@ -238,7 +240,7 @@ export const TRAITS: Trait[] = [
     label: "Looped core",
     group: "residual",
     description:
-      "The middle of the stack runs more than once on the same weights. interp-engine gives every run its own layer index (a visit), which is how this diagram unrolls it, and from the second pass on each sublayer also reads a message from the pass before.",
+      "The middle of the stack runs more than once on the same weights. interp-engine gives every run its own layer index (a visit), which is how this diagram unrolls it, and from the second pass on the residual goes back to what it was before the loop, so the pass before is heard only through the message each sublayer reads.",
     exampleModels: ["thinkingmachines/Inkling-2-Mini"],
     minLayers: 3,
   },

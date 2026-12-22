@@ -125,13 +125,13 @@ export function pointEffects(id: TraitId, traits: Set<TraitId>): PointEffects {
 }
 
 function signature(node: GraphNode, side: Side): string {
-  const isMoe =
-    side.graph.layers.find((band) => band.index === node.layer)?.isMoe ?? false;
+  const band = side.graph.layers.find((b) => b.index === node.layer);
   const formula = formulaFor(node.point, {
     traits: side.traits,
     layer: node.layer,
     stream: node.stream,
-    isMoe,
+    isMoe: band?.isMoe ?? false,
+    wiring: band?.wiring,
   });
 
   return [

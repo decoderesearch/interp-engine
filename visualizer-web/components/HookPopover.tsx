@@ -36,6 +36,7 @@ import type {
   EngineId,
   GraphNode,
   PointName,
+  ResidualWiring,
   Role,
   TraitId,
   Width,
@@ -88,6 +89,8 @@ interface Props {
   node: GraphNode;
   traits: Set<TraitId>;
   isMoe: boolean;
+  /** The layer's residual wiring, where it is not one running sum. */
+  wiring?: ResidualWiring;
   /** Which stack the card is speaking. Only interp-engine gets the snippets. */
   engineId: EngineId;
   /** The checkpoint the snippets load, from the pane's own architecture. */
@@ -100,6 +103,7 @@ export function HookPopover({
   node,
   traits,
   isMoe,
+  wiring,
   engineId,
   hfId,
   narrow,
@@ -118,6 +122,7 @@ export function HookPopover({
         layer: node.layer,
         stream: node.stream,
         isMoe,
+        wiring,
       }),
     }))
     .filter((d) => d.formula !== null);

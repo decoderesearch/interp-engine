@@ -154,6 +154,42 @@ export function glyphFor(fanout: number): Glyph {
   return { kind: "band", half: height / 2, spacing: 0, count: fanout };
 }
 
+/**
+ * How far below the spine each held state runs, in the gap `branch` leaves free
+ * there: spine labels go above, and the first MLP row's go below its glyphs. The
+ * saved block states come first and the previous pass's states under them, a step
+ * apart so the two groups read as two.
+ */
+export function railOffset(slot: number, compact = false): number {
+  const [first, pitch] = compact ? [11, 4] : [15, 6];
+  return first + slot * pitch;
+}
+
+/** A state leaving the spine at `x1` and running level at `y2` until `x2`. */
+export function railPath(
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+): string {
+  const level = Math.min(x1 + COL_W, x2);
+  return `${curvePath(x1, y1, level, y2)} L ${round(x2)} ${round(y2)}`;
+}
+
+/** A tick across the rails being read, then a curve from it to the reader. */
+export function tapPath(
+  x1: number,
+  top: number,
+  bottom: number,
+  x2: number,
+  y2: number,
+): string {
+  const up = y2 < top;
+  const [far, near] = up ? [bottom, top] : [top, bottom];
+  const curve = curvePath(x1, near, x2, y2).replace(/^M/, "L");
+  return `M ${round(x1)} ${round(far)} ${curve}`;
+}
+
 /** Vertical separation between parallel residual streams. */
 export function streamGap(streams: number): number {
   return streams <= 3 ? 26 : streams <= 5 ? 20 : 15;

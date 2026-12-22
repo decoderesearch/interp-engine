@@ -32,10 +32,20 @@ interface Props {
 }
 
 export function Sidebar({ state, note, examples, touch = false }: Props) {
+  const drawn = new Set(
+    [state.graph, state.compareGraph].flatMap(
+      (graph) => graph?.edges.map((edge) => edge.kind) ?? [],
+    ),
+  );
+
   return (
     <div className="flex flex-col gap-y-5 p-4">
       <Section title="Legend">
-        <Legend comparing={state.comparing} />
+        <Legend
+          comparing={state.comparing}
+          savedStates={drawn.has("rail")}
+          messages={drawn.has("message")}
+        />
       </Section>
 
       <Section title="Dimensions">
