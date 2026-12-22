@@ -8,6 +8,7 @@ measured are quoted in the assertions that were calibrated against them.
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import types
 
@@ -225,6 +226,18 @@ def _hub_repo(monkeypatch, tensors: dict[str, tuple[str, list[int]]], on_disk: i
             id="fp8",
         ),
         pytest.param(
+            {"quant_method": "nvfp4"},
+            {
+                "experts.w1_weight": ("U8", [4, 64, 32]),
+                "experts.w1_weight.scale": ("F8_E4M3", [4, 64, 4]),
+                "experts.w1_weight.scale2": ("F32", [4]),
+                "experts.w1_weight.original_shape": ("I64", [3]),
+                "experts.w1_weight.input_amax": ("BF16", [1]),
+            },
+            4 * 64 * 64,
+            id="nvfp4-nested-under-the-weight",
+        ),
+        pytest.param(
             {"quant_method": "mxfp4"},
             {"experts.up_proj_blocks": ("U8", [64, 2, 16]), "experts.up_proj_scales": ("U8", [64, 2])},
             64 * 64,
@@ -264,6 +277,60 @@ def test_quantization_metadata_is_not_counted_as_parameters(monkeypatch, quantiz
     # The raw header counts and the bytes on disk still include the metadata.
     assert weights.stored_elements == sum(math.prod(s) for _, s in {**dense, **packed}.values())
     assert weights.on_disk_bytes == 12_345
+
+
+@pytest.mark.parametrize(
+    ("quantization_config", "sidecar", "method", "params"),
+    [
+        pytest.param({"quant_algo": "NVFP4"}, "", "modelopt nvfp4", 3 * 64 * 64, id="quant_algo"),
+        pytest.param(
+            {"config_groups": {"g": {"weights": {"num_bits": 4, "type": "float"}}}},
+            "",
+            "modelopt fp4",
+            3 * 64 * 64,
+            id="config_groups",
+        ),
+        pytest.param({}, "nvfp4", "modelopt nvfp4", 3 * 64 * 64, id="sidecar"),
+        # Nothing names a width, so the bytes stay counted one each rather than unpacked on a guess.
+        pytest.param({"quant_algo": "SOMETHING_NEW"}, "something_new", "modelopt", 2 * 64 * 64, id="unrecognized"),
+    ],
+)
+def test_modelopt_takes_its_width_from_the_algorithm(monkeypatch, quantization_config, sidecar, method, params):
+    """`modelopt` is an exporter; `quant_algo` is the format. Mixed precision, as Inkling 2 ships it.
+
+    Two of the three matrices are NVFP4 packed two to a byte, and the third is MXFP8 at one a byte
+    with its scales in `U8`, which must not be unpacked as if they were weights.
+    """
+    packed = {
+        "a.w_weight": ("U8", [64, 32]),
+        "a.w_weight_scale": ("F8_E4M3", [64, 4]),
+        "b.w_weight": ("U8", [32, 64]),
+        "b.w_weight_scale": ("F8_E4M3", [32, 8]),
+        "c.w_weight": ("F8_E4M3", [64, 64]),
+        "c.w_weight_scale": ("U8", [64, 2]),
+        "c.w_weight_amax": ("F32", [1]),
+    }
+    _hub_repo(monkeypatch, {"embed.weight": ("BF16", [10, 64]), **packed}, on_disk=9_999)
+    monkeypatch.setattr(mem, "_hub_quant_method", lambda *a, **k: sidecar)
+    config = types.SimpleNamespace(
+        quantization_config={"quant_method": "modelopt", **quantization_config}, dtype="bfloat16"
+    )
+    weights = mem.weight_bytes(config=config, hf_model_id="test/modelopt")
+    assert weights.quant_method == method
+    assert weights.param_count == params + 10 * 64
+    # Served as stored, it costs the file size either way.
+    assert weights.bytes_for_load("auto") == weights.bytes_for_load("bfloat16", dequantizes=False) == 9_999
+
+
+def test_modelopt_fp8_already_counted_right_and_still_does(monkeypatch):
+    """One parameter a byte is what a bare `modelopt` was read as, so naming fp8 changes no count."""
+    _hub_repo(monkeypatch, {"q_proj.weight": ("F8_E4M3", [64, 64]), "q_proj.weight_scale": ("F32", [])}, on_disk=4_100)
+    config = types.SimpleNamespace(
+        quantization_config={"quant_method": "modelopt", "quant_algo": "FP8"}, dtype="bfloat16"
+    )
+    weights = mem.weight_bytes(config=config, hf_model_id="test/modelopt-fp8")
+    assert weights.param_count == 64 * 64
+    assert weights.quant_family() == "fp8"
 
 
 def test_a_dense_checkpoint_counts_every_tensor(monkeypatch):
@@ -1434,3 +1501,98 @@ def test_a_multimodal_floor_is_the_narrowest_batch_priced() -> None:
     assert spec.max_num_batched_tokens == 8192
     unconstrained = mem.WorkloadSpec(backend="vllm").with_defaults(facts())
     assert unconstrained.max_num_batched_tokens == 2048
+
+
+# --- KV cache shapes that differ by layer ---------------------------------------------------------
+
+
+def _attention_config(**overrides):
+    """A config whose layers all cache 8 heads of 128, before the overrides."""
+    fields = {
+        "num_hidden_layers": 6,
+        "hidden_size": 1024,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+        "vocab_size": 1000,
+        "sliding_window": 512,
+        "layer_types": ["sliding_attention"] * 4 + ["full_attention"] * 2,
+        "dtype": "bfloat16",
+    }
+    return types.SimpleNamespace(**{**fields, **overrides})
+
+
+@pytest.mark.parametrize(
+    ("overrides", "layouts", "elements"),
+    [
+        pytest.param({}, (), 6 * 8 * 256, id="uniform"),
+        pytest.param(
+            {"swa_num_key_value_heads": 16, "swa_head_dim": 128},
+            ((4, 16, 16 * 256), (2, 8, 8 * 256)),
+            4 * 16 * 256 + 2 * 8 * 256,
+            id="more-heads-on-sliding-layers",
+        ),
+        pytest.param(
+            {"global_head_dim": 512, "num_global_key_value_heads": 2, "attention_k_eq_v": True},
+            ((4, 8, 8 * 256), (2, 2, 2 * 1024)),
+            4 * 8 * 256 + 2 * 2 * 1024,
+            id="wider-heads-on-full-layers",
+        ),
+        pytest.param({"num_kv_shared_layers": 3}, ((3, 8, 8 * 256),), 3 * 8 * 256, id="shared-layers-cache-nothing"),
+    ],
+)
+def test_the_kv_cache_is_priced_layer_by_layer(monkeypatch, overrides, layouts, elements):
+    _hub_repo(monkeypatch, {"embed_tokens.weight": ("BF16", [1000, 1024])}, on_disk=2_048_000)
+    monkeypatch.setattr(mem, "hub_kv_quant_algo", lambda *_: "")
+    model = mem.model_memory_facts("test/layers", config=_attention_config(**overrides))
+    assert mem.kv_bytes_per_token(model) == elements * 2
+    assert model.kv_layouts == layouts
+
+
+def test_kv_sharding_stops_at_each_layers_own_head_count():
+    """At 16 ranks the 16-head layers still halve and the 8-head ones have stopped dividing."""
+    model = dataclasses.replace(facts(n_layers=6), kv_layouts=((4, 16, 4096), (2, 8, 2048)))
+    total = 4 * 4096 + 2 * 2048
+    assert mem.kv_shards(model, 8) == 8
+    assert total / mem.kv_shards(model, 16) == pytest.approx(4 * 4096 / 16 + 2 * 2048 / 8)
+
+
+def test_a_looped_trunk_repeats_its_layers_kv_shapes(monkeypatch):
+    _hub_repo(monkeypatch, {"embed_tokens.weight": ("BF16", [1000, 1024])}, on_disk=2_048_000)
+    monkeypatch.setattr(mem, "hub_kv_quant_algo", lambda *_: "")
+    config = _attention_config(
+        swa_num_key_value_heads=16, loop_layer_index_start=1, loop_layer_index_end=5, loop_num_passes=3
+    )
+    # Layers 1-3 slide and layer 4 is full, three times over; layer 0 slides and layer 5 is full.
+    assert mem.model_memory_facts("test/loop", config=config).kv_layouts == ((10, 16, 4096), (4, 8, 2048))
+
+
+# --- bitsandbytes ----------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("bits", "packed"),
+    [
+        (
+            4,
+            {
+                "q_proj.weight": ("U8", [64 * 32, 1]),
+                "q_proj.weight.absmax": ("U8", [64]),
+                "q_proj.weight.nested_absmax": ("F32", [1]),
+                "q_proj.weight.quant_map": ("F32", [16]),
+                "q_proj.weight.quant_state.bitsandbytes__nf4": ("U8", [170]),
+            },
+        ),
+        (8, {"q_proj.weight": ("I8", [64, 64]), "q_proj.SCB": ("F32", [64]), "q_proj.weight_format": ("U8", [])}),
+    ],
+)
+def test_bitsandbytes_weights_are_counted_unpacked_and_loaded_packed(monkeypatch, bits, packed):
+    _hub_repo(monkeypatch, {"embed_tokens.weight": ("BF16", [100, 64]), **packed}, on_disk=20_000)
+    quantization = {"quant_method": "bitsandbytes", f"load_in_{bits}bit": True}
+    config = types.SimpleNamespace(quantization_config=quantization, dtype="bfloat16")
+    weights = mem.weight_bytes(config=config, hf_model_id="test/bnb")
+    assert weights.param_count == 100 * 64 + 64 * 64
+    # A dtype casts only the modules bitsandbytes left alone; the packed ones are never expanded.
+    assert weights.bytes_for_load("bfloat16") == 20_000
+    assert weights.bytes_for_load("float32") == 20_000 + 100 * 64 * 2
+    assert weights.dequantized_bytes() is None

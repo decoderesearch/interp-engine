@@ -74,6 +74,35 @@ const MODELS = [
     why: "mixed precision: fp4 routed experts under an fp8 scheme, MLA, and ue8m0 scale tensors. The two sides reach its parameter count from opposite metadata -- headers here, the Hub's aggregate there -- and drifted 1.84x apart unnoticed while it was absent from this list",
   },
   {
+    id: "nvidia/Qwen3-8B-NVFP4",
+    why: "declared as `modelopt`, which names the exporter; the 4-bit width is beside it in `quant_algo`",
+  },
+  {
+    id: "thinkingmachines/Inkling-2-Mini",
+    why: "a looped trunk that lists its sliding-window layers by index, under names no other family uses",
+  },
+  {
+    id: "thinkingmachines/Inkling",
+    why: "KV heads differ by layer: 16 on the sliding-window layers, 8 on the full ones",
+  },
+  {
+    id: "google/gemma-4-12B-it",
+    why: "head counts and widths differ by layer: 8 of 256 on the sliding layers, 1 of 512 on the full ones, which tensor parallelism cannot divide",
+    gated: true,
+  },
+  {
+    id: "mistralai/Mistral-7B-v0.1",
+    why: "one window on every layer, which mixes nothing and pays no hybrid overhead",
+  },
+  {
+    id: "Qwen/Qwen3-Next-80B-A3B-Instruct",
+    why: "linear layers declared by an interval rather than a table",
+  },
+  {
+    id: "unsloth/Qwen3-8B-bnb-4bit",
+    why: "bitsandbytes: the width is in the config's flags, and the scales are U8 like the weights",
+  },
+  {
     id: "Qwen/Qwen3.6-27B",
     why: "hybrid LINEAR attention, which is a different discount from gemma-3's hybrid window: 48 of its 64 layers cache no tokens at all. Both sides classify the block kinds against their own copy of the vocabulary, so a spelling added to one and not the other moves the KV floor 4x",
   },
@@ -289,7 +318,12 @@ async function main(): Promise<void> {
   const token = process.env.HF_TOKEN || (await envToken());
   if (token) console.log("using HF_TOKEN for gated repos\n");
 
+  // Model ids as arguments check only those, so the list can be split across processes.
+  const only = process.argv.slice(2);
+  const unknown = only.filter((id) => !MODELS.some((model) => model.id === id));
+  if (unknown.length) throw new Error(`not in MODELS: ${unknown.join(", ")}`);
   for (const model of MODELS) {
+    if (only.length && !only.includes(model.id)) continue;
     if (model.gated && !token) {
       console.log(`${model.id}: skipped, gated and no HF_TOKEN\n`);
       continue;

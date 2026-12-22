@@ -16,7 +16,7 @@ export interface CachedModel {
   sha: string;
 }
 
-export const GENERATED_AT = "2026-12-22T06:13:29.797Z";
+export const GENERATED_AT = "2026-12-22T20:22:20.665Z";
 
 /** Keyed by lowercased model id; `facts.modelId` keeps the canonical spelling. */
 export const MODEL_CACHE: Record<string, CachedModel> = {
@@ -48,6 +48,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
       "nExperts": 0,
       "layerTypes": null,
       "slidingWindow": null,
+      "uniformWindow": false,
+      "kvLayouts": null,
       "nResidualStreams": 1,
       "maxPositionEmbeddings": 4096,
       "architecture": "Olmo2ForCausalLM",
@@ -155,6 +157,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "full_attention"
       ],
       "slidingWindow": 4096,
+      "uniformWindow": false,
+      "kvLayouts": null,
       "nResidualStreams": 1,
       "maxPositionEmbeddings": 65536,
       "architecture": "Olmo3ForCausalLM",
@@ -197,6 +201,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
       "nExperts": 0,
       "layerTypes": null,
       "slidingWindow": null,
+      "uniformWindow": false,
+      "kvLayouts": null,
       "nResidualStreams": 1,
       "maxPositionEmbeddings": 2048,
       "architecture": "GPTBigCodeForCausalLM",
@@ -241,19 +247,18 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
       "nExperts": 0,
       "layerTypes": null,
       "slidingWindow": 4096,
+      "uniformWindow": true,
+      "kvLayouts": null,
       "nResidualStreams": 1,
       "maxPositionEmbeddings": 16384,
       "architecture": "Starcoder2ForCausalLM",
       "tiedEmbeddings": true,
-      "derivedDims": [
-        "layer_types"
-      ],
+      "derivedDims": [],
       "kvQuantAlgo": "",
       "gated": false,
       "trunkDimsKnown": true,
       "notes": [
-        "config.json omits head_dim; the key projection in the checkpoint gives 128, so the KV figures are exact rather than derived from hidden_size / heads.",
-        "this model declares a sliding window but no per-layer table, so every layer is priced as if it caches the full context. That over-states the KV cache, often by a lot: a 5:1 sliding trunk really caches the window on five layers in six."
+        "config.json omits head_dim; the key projection in the checkpoint gives 128, so the KV figures are exact rather than derived from hidden_size / heads."
       ]
     },
     "sha": "733247c55e3f73af49ce8e9c7949bf14af205928"
@@ -286,6 +291,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
       "nExperts": 0,
       "layerTypes": null,
       "slidingWindow": null,
+      "uniformWindow": false,
+      "kvLayouts": null,
       "nResidualStreams": 1,
       "maxPositionEmbeddings": 0,
       "architecture": "BloomForCausalLM",
@@ -332,6 +339,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
       "nExperts": 64,
       "layerTypes": null,
       "slidingWindow": null,
+      "uniformWindow": false,
+      "kvLayouts": null,
       "nResidualStreams": 1,
       "maxPositionEmbeddings": 163840,
       "architecture": "DeepseekV2ForCausalLM",
@@ -380,6 +389,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
       "nExperts": 256,
       "layerTypes": null,
       "slidingWindow": 128,
+      "uniformWindow": false,
+      "kvLayouts": null,
       "nResidualStreams": 4,
       "maxPositionEmbeddings": 1048576,
       "architecture": "DeepseekV4ForCausalLM",
@@ -428,6 +439,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
       "nExperts": 256,
       "layerTypes": null,
       "slidingWindow": 128,
+      "uniformWindow": false,
+      "kvLayouts": null,
       "nResidualStreams": 4,
       "maxPositionEmbeddings": 1048576,
       "architecture": "DeepseekV4ForCausalLM",
@@ -473,6 +486,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
       "nExperts": 0,
       "layerTypes": null,
       "slidingWindow": null,
+      "uniformWindow": false,
+      "kvLayouts": null,
       "nResidualStreams": 1,
       "maxPositionEmbeddings": 2048,
       "architecture": "GPTNeoXForCausalLM",
@@ -493,8 +508,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
     "facts": {
       "modelId": "facebook/opt-125m",
       "weights": {
-        "paramCount": 190464000,
-        "onDiskBytes": 380928000,
+        "paramCount": 151855104,
+        "onDiskBytes": 303710208,
         "storedDtype": "float16",
         "quantMethod": "",
         "expertDtype": "",
@@ -515,6 +530,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
       "nExperts": 0,
       "layerTypes": null,
       "slidingWindow": null,
+      "uniformWindow": false,
+      "kvLayouts": null,
       "nResidualStreams": 1,
       "maxPositionEmbeddings": 2048,
       "architecture": "OPTForCausalLM",
@@ -560,6 +577,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
       "nExperts": 0,
       "layerTypes": null,
       "slidingWindow": 4096,
+      "uniformWindow": false,
+      "kvLayouts": null,
       "nResidualStreams": 1,
       "maxPositionEmbeddings": 8192,
       "architecture": "Gemma2ForCausalLM",
@@ -604,6 +623,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
       "nExperts": 0,
       "layerTypes": null,
       "slidingWindow": 4096,
+      "uniformWindow": false,
+      "kvLayouts": null,
       "nResidualStreams": 1,
       "maxPositionEmbeddings": 8192,
       "architecture": "Gemma2ForCausalLM",
@@ -648,6 +669,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
       "nExperts": 0,
       "layerTypes": null,
       "slidingWindow": 1024,
+      "uniformWindow": false,
+      "kvLayouts": null,
       "nResidualStreams": 1,
       "maxPositionEmbeddings": 0,
       "architecture": "Gemma3ForConditionalGeneration",
@@ -696,6 +719,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
       "nExperts": 0,
       "layerTypes": null,
       "slidingWindow": 512,
+      "uniformWindow": false,
+      "kvLayouts": null,
       "nResidualStreams": 1,
       "maxPositionEmbeddings": 32768,
       "architecture": "Gemma3ForCausalLM",
@@ -740,6 +765,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
       "nExperts": 0,
       "layerTypes": null,
       "slidingWindow": 512,
+      "uniformWindow": false,
+      "kvLayouts": null,
       "nResidualStreams": 1,
       "maxPositionEmbeddings": 32768,
       "architecture": "Gemma3ForCausalLM",
@@ -784,6 +811,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
       "nExperts": 0,
       "layerTypes": null,
       "slidingWindow": 1024,
+      "uniformWindow": false,
+      "kvLayouts": null,
       "nResidualStreams": 1,
       "maxPositionEmbeddings": 0,
       "architecture": "Gemma3ForConditionalGeneration",
@@ -880,6 +909,19 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "full_attention"
       ],
       "slidingWindow": 1024,
+      "uniformWindow": false,
+      "kvLayouts": [
+        [
+          40,
+          8,
+          4096
+        ],
+        [
+          8,
+          1,
+          1024
+        ]
+      ],
       "nResidualStreams": 1,
       "maxPositionEmbeddings": 262144,
       "architecture": "Gemma4UnifiedForConditionalGeneration",
@@ -951,6 +993,19 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "full_attention"
       ],
       "slidingWindow": 1024,
+      "uniformWindow": false,
+      "kvLayouts": [
+        [
+          25,
+          8,
+          4096
+        ],
+        [
+          5,
+          2,
+          2048
+        ]
+      ],
       "nResidualStreams": 1,
       "maxPositionEmbeddings": 262144,
       "architecture": "Gemma4ForConditionalGeneration",
@@ -1052,6 +1107,19 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "full_attention"
       ],
       "slidingWindow": 1024,
+      "uniformWindow": false,
+      "kvLayouts": [
+        [
+          50,
+          16,
+          8192
+        ],
+        [
+          10,
+          4,
+          4096
+        ]
+      ],
       "nResidualStreams": 1,
       "maxPositionEmbeddings": 262144,
       "architecture": "Gemma4ForConditionalGeneration",
@@ -1128,6 +1196,19 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "full_attention"
       ],
       "slidingWindow": 512,
+      "uniformWindow": false,
+      "kvLayouts": [
+        [
+          12,
+          1,
+          512
+        ],
+        [
+          3,
+          1,
+          1024
+        ]
+      ],
       "nResidualStreams": 1,
       "maxPositionEmbeddings": 131072,
       "architecture": "Gemma4ForConditionalGeneration",
@@ -1205,6 +1286,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "full_attention"
       ],
       "slidingWindow": null,
+      "uniformWindow": false,
+      "kvLayouts": null,
       "nResidualStreams": 1,
       "maxPositionEmbeddings": 65536,
       "architecture": "SmolLM3ForCausalLM",
@@ -1247,6 +1330,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
       "nExperts": 32,
       "layerTypes": null,
       "slidingWindow": null,
+      "uniformWindow": false,
+      "kvLayouts": null,
       "nResidualStreams": 1,
       "maxPositionEmbeddings": 4096,
       "architecture": "GraniteMoeForCausalLM",
@@ -1289,6 +1374,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
       "nExperts": 0,
       "layerTypes": null,
       "slidingWindow": null,
+      "uniformWindow": false,
+      "kvLayouts": null,
       "nResidualStreams": 1,
       "maxPositionEmbeddings": 131072,
       "architecture": "GraniteForCausalLM",
@@ -1357,6 +1444,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "conv"
       ],
       "slidingWindow": null,
+      "uniformWindow": false,
+      "kvLayouts": null,
       "nResidualStreams": 1,
       "maxPositionEmbeddings": 128000,
       "architecture": "Lfm2MoeForCausalLM",
@@ -1414,6 +1503,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "conv"
       ],
       "slidingWindow": null,
+      "uniformWindow": false,
+      "kvLayouts": null,
       "nResidualStreams": 1,
       "maxPositionEmbeddings": 128000,
       "architecture": "Lfm2ForCausalLM",
@@ -1456,6 +1547,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
       "nExperts": 0,
       "layerTypes": null,
       "slidingWindow": null,
+      "uniformWindow": false,
+      "kvLayouts": null,
       "nResidualStreams": 1,
       "maxPositionEmbeddings": 131072,
       "architecture": "LlamaForCausalLM",
@@ -1498,6 +1591,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
       "nExperts": 0,
       "layerTypes": null,
       "slidingWindow": null,
+      "uniformWindow": false,
+      "kvLayouts": null,
       "nResidualStreams": 1,
       "maxPositionEmbeddings": 131072,
       "architecture": "LlamaForCausalLM",
@@ -1538,6 +1633,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
       "nExperts": 0,
       "layerTypes": null,
       "slidingWindow": null,
+      "uniformWindow": false,
+      "kvLayouts": null,
       "nResidualStreams": 1,
       "maxPositionEmbeddings": 2048,
       "architecture": "PhiForCausalLM",
@@ -1580,20 +1677,20 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
       "nExperts": 0,
       "layerTypes": null,
       "slidingWindow": 2047,
+      "uniformWindow": true,
+      "kvLayouts": null,
       "nResidualStreams": 1,
       "maxPositionEmbeddings": 4096,
       "architecture": "Phi3ForCausalLM",
       "tiedEmbeddings": false,
       "derivedDims": [
-        "head_dim",
-        "layer_types"
+        "head_dim"
       ],
       "kvQuantAlgo": "",
       "gated": false,
       "trunkDimsKnown": true,
       "notes": [
-        "config.json omits head_dim, so it was derived as hidden_size / num_attention_heads. Some families set a different value in their model class (gemma-3-12b's is 256 where the division gives 240), and a derived value that is too small UNDER-states the KV cache.",
-        "this model declares a sliding window but no per-layer table, so every layer is priced as if it caches the full context. That over-states the KV cache, often by a lot: a 5:1 sliding trunk really caches the window on five layers in six."
+        "config.json omits head_dim, so it was derived as hidden_size / num_attention_heads. Some families set a different value in their model class (gemma-3-12b's is 256 where the division gives 240), and a derived value that is too small UNDER-states the KV cache."
       ]
     },
     "sha": "f39ac1d28e925b323eae81227eaba4464caced4e"
@@ -1626,19 +1723,17 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
       "nExperts": 16,
       "layerTypes": null,
       "slidingWindow": 2047,
+      "uniformWindow": true,
+      "kvLayouts": null,
       "nResidualStreams": 1,
       "maxPositionEmbeddings": 4096,
       "architecture": "PhiMoEForCausalLM",
       "tiedEmbeddings": false,
-      "derivedDims": [
-        "layer_types"
-      ],
+      "derivedDims": [],
       "kvQuantAlgo": "",
       "gated": false,
       "trunkDimsKnown": true,
-      "notes": [
-        "this model declares a sliding window but no per-layer table, so every layer is priced as if it caches the full context. That over-states the KV cache, often by a lot: a 5:1 sliding trunk really caches the window on five layers in six."
-      ]
+      "notes": []
     },
     "sha": "f620b32c0d3e8f7e76f57ccdaa88e0df8bc8bfcd"
   },
@@ -1670,19 +1765,18 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
       "nExperts": 0,
       "layerTypes": null,
       "slidingWindow": 4096,
+      "uniformWindow": true,
+      "kvLayouts": null,
       "nResidualStreams": 1,
       "maxPositionEmbeddings": 32768,
       "architecture": "MistralForCausalLM",
       "tiedEmbeddings": false,
-      "derivedDims": [
-        "layer_types"
-      ],
+      "derivedDims": [],
       "kvQuantAlgo": "",
       "gated": false,
       "trunkDimsKnown": true,
       "notes": [
-        "config.json omits head_dim; the key projection in the checkpoint gives 128, so the KV figures are exact rather than derived from hidden_size / heads.",
-        "this model declares a sliding window but no per-layer table, so every layer is priced as if it caches the full context. That over-states the KV cache, often by a lot: a 5:1 sliding trunk really caches the window on five layers in six."
+        "config.json omits head_dim; the key projection in the checkpoint gives 128, so the KV figures are exact rather than derived from hidden_size / heads."
       ]
     },
     "sha": "27d67f1b5f57dc0953326b2601d68371d40ea8da"
@@ -1717,6 +1811,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
       "nExperts": 384,
       "layerTypes": null,
       "slidingWindow": null,
+      "uniformWindow": false,
+      "kvLayouts": null,
       "nResidualStreams": 1,
       "maxPositionEmbeddings": 262144,
       "architecture": "KimiK25ForConditionalGeneration",
@@ -1763,6 +1859,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
       "nExperts": 384,
       "layerTypes": null,
       "slidingWindow": null,
+      "uniformWindow": false,
+      "kvLayouts": null,
       "nResidualStreams": 1,
       "maxPositionEmbeddings": 262144,
       "architecture": "KimiK25ForConditionalGeneration",
@@ -1810,6 +1908,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
       "nExperts": 0,
       "layerTypes": null,
       "slidingWindow": null,
+      "uniformWindow": false,
+      "kvLayouts": null,
       "nResidualStreams": 1,
       "maxPositionEmbeddings": 131072,
       "architecture": "LlamaForCausalLM",
@@ -1893,6 +1993,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "mlp"
       ],
       "slidingWindow": null,
+      "uniformWindow": false,
+      "kvLayouts": null,
       "nResidualStreams": 1,
       "maxPositionEmbeddings": 262144,
       "architecture": "NemotronHForCausalLM",
@@ -1933,6 +2035,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
       "nExperts": 0,
       "layerTypes": null,
       "slidingWindow": null,
+      "uniformWindow": false,
+      "kvLayouts": null,
       "nResidualStreams": 1,
       "maxPositionEmbeddings": 1024,
       "architecture": "GPT2LMHeadModel",
@@ -2003,6 +2107,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "full_attention"
       ],
       "slidingWindow": 128,
+      "uniformWindow": false,
+      "kvLayouts": null,
       "nResidualStreams": 1,
       "maxPositionEmbeddings": 131072,
       "architecture": "GptOssForCausalLM",
@@ -2042,20 +2148,19 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
       "intermediateSize": 18944,
       "nExperts": 0,
       "layerTypes": null,
-      "slidingWindow": 131072,
+      "slidingWindow": null,
+      "uniformWindow": false,
+      "kvLayouts": null,
       "nResidualStreams": 1,
       "maxPositionEmbeddings": 32768,
       "architecture": "Qwen2ForCausalLM",
       "tiedEmbeddings": false,
-      "derivedDims": [
-        "layer_types"
-      ],
+      "derivedDims": [],
       "kvQuantAlgo": "",
       "gated": false,
       "trunkDimsKnown": true,
       "notes": [
-        "config.json omits head_dim; the key projection in the checkpoint gives 128, so the KV figures are exact rather than derived from hidden_size / heads.",
-        "this model declares a sliding window but no per-layer table, so every layer is priced as if it caches the full context. That over-states the KV cache, often by a lot: a 5:1 sliding trunk really caches the window on five layers in six."
+        "config.json omits head_dim; the key projection in the checkpoint gives 128, so the KV figures are exact rather than derived from hidden_size / heads."
       ]
     },
     "sha": "a09a35458c702b33eeacc393d103063234e8bc28"
@@ -2088,6 +2193,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
       "nExperts": 128,
       "layerTypes": null,
       "slidingWindow": null,
+      "uniformWindow": false,
+      "kvLayouts": null,
       "nResidualStreams": 1,
       "maxPositionEmbeddings": 40960,
       "architecture": "Qwen3MoeForCausalLM",
@@ -2128,6 +2235,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
       "nExperts": 0,
       "layerTypes": null,
       "slidingWindow": null,
+      "uniformWindow": false,
+      "kvLayouts": null,
       "nResidualStreams": 1,
       "maxPositionEmbeddings": 40960,
       "architecture": "Qwen3ForCausalLM",
@@ -2168,6 +2277,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
       "nExperts": 0,
       "layerTypes": null,
       "slidingWindow": null,
+      "uniformWindow": false,
+      "kvLayouts": null,
       "nResidualStreams": 1,
       "maxPositionEmbeddings": 40960,
       "architecture": "Qwen3ForCausalLM",
@@ -2208,6 +2319,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
       "nExperts": 0,
       "layerTypes": null,
       "slidingWindow": null,
+      "uniformWindow": false,
+      "kvLayouts": null,
       "nResidualStreams": 1,
       "maxPositionEmbeddings": 40960,
       "architecture": "Qwen3ForCausalLM",
@@ -2246,8 +2359,59 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
       "vocabSize": 151936,
       "intermediateSize": 5120,
       "nExperts": 512,
-      "layerTypes": null,
+      "layerTypes": [
+        "linear_attention",
+        "linear_attention",
+        "linear_attention",
+        "full_attention",
+        "linear_attention",
+        "linear_attention",
+        "linear_attention",
+        "full_attention",
+        "linear_attention",
+        "linear_attention",
+        "linear_attention",
+        "full_attention",
+        "linear_attention",
+        "linear_attention",
+        "linear_attention",
+        "full_attention",
+        "linear_attention",
+        "linear_attention",
+        "linear_attention",
+        "full_attention",
+        "linear_attention",
+        "linear_attention",
+        "linear_attention",
+        "full_attention",
+        "linear_attention",
+        "linear_attention",
+        "linear_attention",
+        "full_attention",
+        "linear_attention",
+        "linear_attention",
+        "linear_attention",
+        "full_attention",
+        "linear_attention",
+        "linear_attention",
+        "linear_attention",
+        "full_attention",
+        "linear_attention",
+        "linear_attention",
+        "linear_attention",
+        "full_attention",
+        "linear_attention",
+        "linear_attention",
+        "linear_attention",
+        "full_attention",
+        "linear_attention",
+        "linear_attention",
+        "linear_attention",
+        "full_attention"
+      ],
       "slidingWindow": null,
+      "uniformWindow": false,
+      "kvLayouts": null,
       "nResidualStreams": 1,
       "maxPositionEmbeddings": 262144,
       "architecture": "Qwen3NextForCausalLM",
@@ -2314,6 +2478,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "full_attention"
       ],
       "slidingWindow": null,
+      "uniformWindow": false,
+      "kvLayouts": null,
       "nResidualStreams": 1,
       "maxPositionEmbeddings": 262144,
       "architecture": "Qwen3_5ForConditionalGeneration",
@@ -2419,6 +2585,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "full_attention"
       ],
       "slidingWindow": null,
+      "uniformWindow": false,
+      "kvLayouts": null,
       "nResidualStreams": 1,
       "maxPositionEmbeddings": 262144,
       "architecture": "Qwen3_5ForConditionalGeneration",
@@ -2500,6 +2668,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "full_attention"
       ],
       "slidingWindow": null,
+      "uniformWindow": false,
+      "kvLayouts": null,
       "nResidualStreams": 1,
       "maxPositionEmbeddings": 262144,
       "architecture": "Qwen3_5MoeForConditionalGeneration",
@@ -2605,6 +2775,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
         "full_attention"
       ],
       "slidingWindow": null,
+      "uniformWindow": false,
+      "kvLayouts": null,
       "nResidualStreams": 1,
       "maxPositionEmbeddings": 262144,
       "architecture": "Qwen3_5ForConditionalGeneration",
@@ -2646,6 +2818,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
       "nExperts": 0,
       "layerTypes": null,
       "slidingWindow": null,
+      "uniformWindow": false,
+      "kvLayouts": null,
       "nResidualStreams": 1,
       "maxPositionEmbeddings": 131072,
       "architecture": "LlamaForCausalLM",
@@ -2664,16 +2838,16 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
     "facts": {
       "modelId": "thinkingmachines/Inkling-2-Mini",
       "weights": {
-        "paramCount": 26388646440,
+        "paramCount": 26388641280,
         "onDiskBytes": 19525870752,
         "storedDtype": "bfloat16",
-        "quantMethod": "modelopt",
+        "quantMethod": "modelopt nvfp4",
         "expertDtype": "",
         "elementsByDtype": {
           "BF16": 1927217664,
           "F32": 247848,
-          "F8_E4M3": 4076863488,
-          "U8": 20384317440
+          "F8_E4M3": 5350883328,
+          "U8": 10319560704
         },
         "source": "safetensors-index"
       },
@@ -2689,21 +2863,68 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
       "vocabSize": 201024,
       "intermediateSize": 1152,
       "nExperts": 128,
-      "layerTypes": null,
-      "slidingWindow": null,
-      "nResidualStreams": 1,
-      "maxPositionEmbeddings": 0,
-      "architecture": "Inkling2LoopForConditionalGeneration",
-      "tiedEmbeddings": true,
-      "derivedDims": [
-        "max_position_embeddings"
+      "layerTypes": [
+        "hybrid_sliding",
+        "hybrid_sliding",
+        "hybrid_sliding",
+        "hybrid_sliding",
+        "hybrid_sliding",
+        "hybrid",
+        "hybrid_sliding",
+        "hybrid_sliding",
+        "hybrid_sliding",
+        "hybrid_sliding",
+        "hybrid_sliding",
+        "hybrid",
+        "hybrid_sliding",
+        "hybrid_sliding",
+        "hybrid_sliding",
+        "hybrid_sliding",
+        "hybrid_sliding",
+        "hybrid",
+        "hybrid_sliding",
+        "hybrid_sliding",
+        "hybrid_sliding",
+        "hybrid_sliding",
+        "hybrid_sliding",
+        "hybrid",
+        "hybrid_sliding",
+        "hybrid_sliding",
+        "hybrid_sliding",
+        "hybrid_sliding",
+        "hybrid_sliding",
+        "hybrid",
+        "hybrid_sliding",
+        "hybrid_sliding",
+        "hybrid_sliding",
+        "hybrid_sliding",
+        "hybrid_sliding",
+        "hybrid",
+        "hybrid_sliding",
+        "hybrid_sliding",
+        "hybrid_sliding",
+        "hybrid_sliding",
+        "hybrid_sliding",
+        "hybrid",
+        "hybrid_sliding",
+        "hybrid_sliding",
+        "hybrid_sliding",
+        "hybrid_sliding",
+        "hybrid_sliding",
+        "hybrid"
       ],
+      "slidingWindow": 1024,
+      "uniformWindow": false,
+      "kvLayouts": null,
+      "nResidualStreams": 1,
+      "maxPositionEmbeddings": 1048576,
+      "architecture": "Inkling2LoopForConditionalGeneration",
+      "tiedEmbeddings": false,
+      "derivedDims": [],
       "kvQuantAlgo": "",
       "gated": false,
       "trunkDimsKnown": true,
-      "notes": [
-        "config.json omits max_position_embeddings, so the model's advertised context is unknown and a max_model_len has to be chosen rather than defaulted."
-      ]
+      "notes": []
     },
     "sha": "5703cc202c340ac1bfcaa761345d5fd4cfc1d21c"
   },
@@ -2735,6 +2956,8 @@ export const MODEL_CACHE: Record<string, CachedModel> = {
       "nExperts": 0,
       "layerTypes": null,
       "slidingWindow": null,
+      "uniformWindow": false,
+      "kvLayouts": null,
       "nResidualStreams": 1,
       "maxPositionEmbeddings": 32768,
       "architecture": "Glm4ForCausalLM",

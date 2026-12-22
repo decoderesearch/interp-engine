@@ -2065,6 +2065,19 @@ def per_layer_ints(cfg: Any, name: str, n_layers: int) -> tuple[int, ...]:
     return tuple(declared) if len(declared) == n_layers else ()
 
 
+def sliding_layer_ints(cfg: Any, name: str, elsewhere: int, layer_types: Any) -> tuple[int, ...]:
+    """Per-layer values where ``name`` holds the sliding-window layers' own, else ``()``.
+
+    Inkling's spelling: ``swa_num_key_value_heads`` and ``swa_head_dim`` apply to the sliding layers and
+    the plain names to the rest. The large Inkling has 16 KV heads on one kind and 8 on the other.
+    Empty when the two agree, which is what "one value for the model" means everywhere else.
+    """
+    sliding = _first_int(cfg, (name,))
+    if not sliding or sliding == elsewhere or not layer_types:
+        return ()
+    return tuple(sliding if "sliding" in str(kind).lower() else elsewhere for kind in layer_types)
+
+
 def _first_int(cfg: Any, names: tuple[str, ...], default: int = 0) -> int:
     """First of ``names`` present and truthy on ``cfg``, as an int.
 
@@ -2603,8 +2616,10 @@ def resolve_facts(config: Any, *, n_layers_fallback: int | None = None) -> Model
         n_residual_streams=residual_streams(cfg),
         residual_multipliers=residual_multipliers(cfg),
         global_head_dim=_first_int(cfg, ("global_head_dim",)) or None,
-        per_layer_head_dim=per_layer_ints(cfg, "head_dim", n_layers),
-        per_layer_kv_heads=per_layer_ints(cfg, "num_key_value_heads", n_layers),
+        per_layer_head_dim=per_layer_ints(cfg, "head_dim", n_layers)
+        or sliding_layer_ints(cfg, "swa_head_dim", head_dim, layer_types),
+        per_layer_kv_heads=per_layer_ints(cfg, "num_key_value_heads", n_layers)
+        or sliding_layer_ints(cfg, "swa_num_key_value_heads", effective_kv_heads(cfg, n_heads), layer_types),
         global_kv_heads=_first_int(cfg, ("num_global_key_value_heads",)) or None,
         k_eq_v=bool(config_attr(cfg, "attention_k_eq_v", False)),
         v_head_dim=value_head_dim(cfg, head_dim),

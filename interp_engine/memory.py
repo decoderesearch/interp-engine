@@ -45,7 +45,7 @@ from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from interp_engine.facts import FP16_EAGER_OVERFLOW_ARCHS
+from interp_engine.facts import FP16_EAGER_OVERFLOW_ARCHS, ModelFacts
 
 GIB = 1024**3
 
@@ -701,12 +701,18 @@ _QUANT_METADATA = re.compile(
 )
 
 #: Metadata endings too plain to trust alone, and the packed payload that has to sit beside them:
-#: GPTQ/AWQ's ``scales`` next to ``qweight``, MXFP4's ``*_scales`` next to ``*_blocks``.
+#: GPTQ/AWQ's ``scales`` next to ``qweight``, MXFP4's ``*_scales`` next to ``*_blocks``. An empty
+#: payload means the name is nested under the weight itself, as in ``w1_weight.scale`` beside
+#: ``w1_weight``; a module's own ``.scale`` parameter has no tensor at its parent's name.
 _QUANT_METADATA_BESIDE: tuple[tuple[str, str], ...] = (
     (".scales", ".qweight"),
     (".qzeros", ".qweight"),
     (".g_idx", ".qweight"),
     ("_scales", "_blocks"),
+    (".scale", ""),
+    (".scale2", ""),
+    (".original_shape", ""),
+    (".input_amax", ""),
 )
 
 
@@ -1026,6 +1032,11 @@ class WeightBytes:
         if self.is_quantized:
             if not dequantizes:
                 return self.on_disk_bytes
+            if "bitsandbytes" in self.quant_method:
+                # Its weights stay packed whatever dtype is asked for: transformers casts only the
+                # modules it left alone, which are the ones stored at half precision.
+                dense = sum(self.elements_by_dtype.get(tag, 0) for tag in ("BF16", "F16"))
+                return self.on_disk_bytes + int(dense * max(wanted - 2.0, 0.0))
             native = scheme_width(self.quant_method)
             if native is not None and wanted <= native:
                 # Asking for the width it is already stored at, or narrower than transformers will
@@ -1066,9 +1077,10 @@ class WeightBytes:
         The gpt-oss / MXFP4 trap as a number rather than a warning: transformers needs ``kernels``,
         Triton >= 3.4 and compute capability >= 7.5, and if any is missing it *warns* and expands the
         weights instead of failing. Needs the parameter count to be logical rather than stored, which
-        is what :func:`logical_param_count` is for.
+        is what :func:`logical_param_count` is for. None on bitsandbytes too, which has no such
+        fallback: without the library the load raises.
         """
-        if not self.is_quantized:
+        if not self.is_quantized or "bitsandbytes" in self.quant_method:
             return None
         return int(self.param_count * 2)
 
@@ -1116,7 +1128,14 @@ def _quant_method(config: Any) -> tuple[str, str]:
         elif q is not None:
             method = str(getattr(q, "quant_method", "") or getattr(q, "quantization", "") or "")
         if method:
-            scheme = _compressed_tensors_scheme(q) if method.lower() == "compressed-tensors" else ""
+            scheme = ""
+            if method.lower() == "compressed-tensors":
+                scheme = _compressed_tensors_scheme(q)
+            elif method.lower() == "modelopt":
+                scheme = _modelopt_scheme(q)
+            elif method.lower() == "bitsandbytes":
+                # The library, not a width: the config's own flags say which of the two it packed at.
+                scheme = "int4" if _get(q, "load_in_4bit") else "int8" if _get(q, "load_in_8bit") else ""
             if scheme:
                 method = f"{method} {scheme}"
             break
@@ -1157,6 +1176,18 @@ def _compressed_tensors_scheme(quantization_config: Any) -> str:
         if best is None or bits < best[0]:
             best = (bits, f"{kind}{bits}")
     return best[1] if best else ""
+
+
+def _modelopt_scheme(quantization_config: Any) -> str:
+    """The weight format a ``modelopt`` config really declares, e.g. ``nvfp4``. Empty when it says none.
+
+    ``modelopt`` names the exporter, not a width: the format is beside it in ``quant_algo``, or in the
+    same ``config_groups`` a compressed-tensors config has. Read as a bare ``modelopt``, a 4-bit
+    checkpoint's bytes are counted as one parameter each, which leaves out half its packed weights.
+    An algorithm :func:`scheme_width` does not know is left out rather than guessed at.
+    """
+    algo = str(_get(quantization_config, "quant_algo") or "").lower()
+    return algo if scheme_width(algo) is not None else _compressed_tensors_scheme(quantization_config)
 
 
 def _get(holder: Any, key: str) -> Any:
@@ -1451,6 +1482,11 @@ def weight_bytes(
     # unrecognized is priced as though it were dense, which is 43% optimistic on a 4-bit 70B.
     if not method and hf_model_id:
         method = _hub_quant_method(hf_model_id, token)
+    elif method == "modelopt" and hf_model_id:
+        # The exporter without its algorithm; the sidecar ModelOpt writes beside the config has it.
+        algo = _hub_quant_method(hf_model_id, token)
+        if scheme_width(algo) is not None:
+            method = f"{method} {algo}"
     if not method and resolved is not None:
         method = _scheme_from_headers(resolved.elements_by_dtype)
 
@@ -1550,10 +1586,15 @@ class ModelMemoryFacts:
     #: visit count, which is what every per-layer cost here scales with: each loop pass keeps its own KV
     #: cache for the core layers, and static taps, the lens and the activations are all per visit.
     physical_layers: int = 0
+    #: ``(layers, kv heads, elements per token per layer)`` for each KV-cache shape in the trunk, when
+    #: the layers do not all cache the same one: the large Inkling's sliding layers have twice the KV
+    #: heads of its full ones, and Gemma 4's full layers have fewer, wider heads. Layers that reuse
+    #: another's cache are left out. Empty on a uniform trunk, where :attr:`kv_width` is every layer's.
+    kv_layouts: tuple[tuple[int, int, int], ...] = ()
 
     @property
     def kv_width(self) -> int:
-        """KV-cache elements per token per layer, K and V together."""
+        """KV-cache elements per token per layer, K and V together. See :attr:`kv_layouts` first."""
         return kv_cache_width(
             n_kv_heads=self.n_kv_heads,
             head_dim=self.head_dim,
@@ -1601,6 +1642,8 @@ class ModelMemoryFacts:
         trunk with no attention anywhere, which :func:`kv_bytes_per_token` turns into its "cannot size
         this" answer rather than into free context.
         """
+        if self.kv_layouts:
+            return sum(layers for layers, _heads, _width in self.kv_layouts)
         return max(self.n_layers - self.recurrent_layers, 0)
 
     @property
@@ -1647,7 +1690,7 @@ def kv_cache_width(
     return heads * (int(head_dim) + (int(v_head_dim) or int(head_dim)))
 
 
-def kv_shards(facts: ModelMemoryFacts, num_gpus: int) -> int:
+def kv_shards(facts: ModelMemoryFacts, num_gpus: int) -> float:
     """How many ways tensor parallelism actually divides the KV cache.
 
     **Not the rank count**, which is the assumption to get rid of. vLLM shards the cache by *KV
@@ -1664,8 +1707,14 @@ def kv_shards(facts: ModelMemoryFacts, num_gpus: int) -> int:
     fallback. That figure is a whole-model worst case with no head structure behind it, and dividing
     a worst case by a rank count would invent exactly the precision the fallback exists because we
     lack.
+
+    Where layers differ in KV heads each divides by its own count, so this is the whole cache over one
+    card's share of it, and need not be a whole number.
     """
     tp = max(int(num_gpus), 1)
+    if facts.kv_layouts:
+        total = sum(layers * width for layers, _heads, width in facts.kv_layouts)
+        return total / sum(layers * width / min(tp, heads) for layers, heads, width in facts.kv_layouts)
     if facts.kv_latent_width > 0 or facts.n_kv_heads <= 0 or facts.head_dim <= 0:
         return 1
     return min(tp, facts.n_kv_heads)
@@ -1701,6 +1750,8 @@ def kv_bytes_per_token(facts: ModelMemoryFacts, *, kv_dtype: str = "auto", model
         declared = dtype_bytes_or_none(facts.kv_quant_algo)
         model = dtype_bytes(model_dtype)
         width = min(declared, model) if declared is not None else model
+    if facts.kv_layouts:
+        return sum(layers * elements for layers, _heads, elements in facts.kv_layouts) * width
     return facts.kv_caching_layers * max(facts.kv_width, 1) * width
 
 
@@ -2642,7 +2693,7 @@ def estimate(
     if facts.recurrent_layers:
         kv_note += f" ({facts.kv_caching_layers} of {facts.n_layers}; the rest are recurrent)"
     if tp > 1:
-        kv_note += f", sharded {shards} ways" if shards > 1 else ", replicated on every rank"
+        kv_note += f", sharded {shards:.3g} ways" if shards > 1 else ", replicated on every rank"
     terms.append(MemoryTerm("kv_cache_floor", kv_floor, "pool", kv_note))
 
     pool_available = int(spec.gpu_memory_utilization * gpu.total_bytes)
@@ -2840,6 +2891,40 @@ def looped_layers(
     return plan.n_visits, kinds
 
 
+def kv_cache_layouts(config: Any, facts: ModelFacts) -> tuple[tuple[int, int, int], ...]:
+    """:attr:`ModelMemoryFacts.kv_layouts` for a config, one entry per distinct shape in layer order.
+
+    vLLM gives each layer blocks of its own shape and none to a layer that shares another's, so the
+    cache is the sum over layers. Its 0.35 allocator, run on the Gemma 4 and Inkling layouts, spends
+    within 1% of that sum at a 4k context. A looped trunk repeats its core layers once per pass.
+    """
+    from interp_engine.facts import NO_ATTENTION_LAYER_KINDS
+    from interp_engine.loop import loop_plan
+
+    if facts.kv_latent_width or not (facts.n_layers and facts.n_kv_heads and facts.head_dim):
+        return ()
+    try:
+        plan = loop_plan(config, n_blocks=facts.n_layers)
+    except (TypeError, ValueError):
+        plan = None
+    order = [layer for layer, _pass in plan.visits] if plan else range(facts.n_layers)
+    kinds = facts.layer_types or ()
+    counts: dict[tuple[int, int], int] = {}
+    shared = False
+    for layer in order:
+        if layer < len(kinds) and kinds[layer].lower() in NO_ATTENTION_LAYER_KINDS:
+            continue
+        if facts.is_kv_shared_layer(layer):
+            shared = True
+            continue
+        heads = facts.kv_heads_for_layer(layer)
+        shape = (heads, heads * (facts.head_dim_for_layer(layer) + facts.value_head_dim_for_layer(layer)))
+        counts[shape] = counts.get(shape, 0) + 1
+    if len(counts) < 2 and not shared:
+        return ()
+    return tuple((layers, heads, width) for (heads, width), layers in counts.items())
+
+
 def model_memory_facts(
     hf_model_id: str,
     *,
@@ -2913,6 +2998,7 @@ def model_memory_facts(
         architecture=f.architecture,
         kv_quant_algo=hub_kv_quant_algo(hf_model_id, token),
         tied_embeddings=f.tied_embeddings,
+        kv_layouts=kv_cache_layouts(config, f),
     )
 
 

@@ -118,6 +118,14 @@ export interface ModelMemoryFacts {
   /** Per-layer attention kinds when the config states them. Sliding layers cache far less KV. */
   layerTypes: string[] | null;
   slidingWindow: number | null;
+  /** Whether every layer slides over {@link slidingWindow}, as on Mistral; no layer mixing then. */
+  uniformWindow: boolean;
+  /**
+   * `[layers, kv heads, elements per token per layer]` for each KV-cache shape in the trunk, when the
+   * layers do not all cache the same one. Null on a uniform trunk, where {@link kvCacheWidth} is every
+   * layer's. Mirrors `ModelMemoryFacts.kv_layouts`.
+   */
+  kvLayouts: [number, number, number][] | null;
   /** Parallel residual streams. >1 multiplies every static tap buffer. */
   nResidualStreams: number;
   /** The model's advertised context, which is the `max_model_len` default. */
@@ -285,12 +293,19 @@ const QUANT_METADATA = new RegExp(
   ].join("|"),
 );
 
-/** Endings too plain to trust alone, and the packed payload that has to sit beside them. */
+/**
+ * Endings too plain to trust alone, and the packed payload that has to sit beside them. An empty
+ * payload means the name is nested under the weight itself: `w1_weight.scale` beside `w1_weight`.
+ */
 const QUANT_METADATA_BESIDE: [string, string][] = [
   [".scales", ".qweight"],
   [".qzeros", ".qweight"],
   [".g_idx", ".qweight"],
   ["_scales", "_blocks"],
+  [".scale", ""],
+  [".scale2", ""],
+  [".original_shape", ""],
+  [".input_amax", ""],
 ];
 
 /** Whether a tensor is quantization metadata; mirrors `interp_engine.memory.quant_metadata_by_dtype`. */
@@ -404,6 +419,14 @@ export function bytesForLoad(
     return weights.onDiskBytes;
   if (weights.quantMethod) {
     if (!dequantizes) return weights.onDiskBytes;
+    if (weights.quantMethod.includes("bitsandbytes")) {
+      // Its weights stay packed whatever dtype is asked for: transformers casts only the modules it
+      // left alone, which are the ones stored at half precision.
+      const dense =
+        (weights.elementsByDtype.BF16 ?? 0) +
+        (weights.elementsByDtype.F16 ?? 0);
+      return weights.onDiskBytes + Math.trunc(dense * Math.max(wanted - 2, 0));
+    }
     const native = schemeWidth(weights.quantMethod);
     // Asking for the width it is already stored at, or narrower than transformers will give you:
     // the checkpoint is served natively and the file size stands.
@@ -812,7 +835,7 @@ const LAYER_PATTERN_ATTRS = [
   "layers_block_type",
 ] as const;
 
-function layerTypes(cfg: Json): string[] | null {
+function layerTypes(cfg: Json, nLayers: number): string[] | null {
   const declared = cfg.layer_types;
   if (Array.isArray(declared) && declared.length) return declared.map(String);
   for (const attr of LAYER_PATTERN_ATTRS) {
@@ -822,7 +845,99 @@ function layerTypes(cfg: Json): string[] | null {
     }
     if (Array.isArray(pattern) && pattern.length) return pattern.map(String);
   }
+  // Inkling lists the sliding-window layers by index; every other layer attends to the full context.
+  const local = cfg.local_layer_ids;
+  if (Array.isArray(local) && local.length && nLayers) {
+    const windowed = new Set(local);
+    return Array.from({ length: nLayers }, (_, i) =>
+      windowed.has(i) ? "hybrid_sliding" : "hybrid",
+    );
+  }
+  // One full-attention layer every `full_attention_interval`, the rest linear: Qwen3-Next's spelling.
+  const interval = firstInt(cfg, ["full_attention_interval"]);
+  if (interval && nLayers) {
+    return Array.from({ length: nLayers }, (_, i) =>
+      (i + 1) % interval ? "linear_attention" : "full_attention",
+    );
+  }
+  // Qwen2 and Qwen3 slide from layer `max_window_layers` up, and only when switched on. Qwen3-MoE
+  // states the same fields and its class ignores the layer one.
+  const from = cfg.max_window_layers;
+  if (
+    cfg.use_sliding_window === true &&
+    typeof from === "number" &&
+    nLayers &&
+    !UNIFORM_WINDOW_MODEL_TYPES.has(String(cfg.model_type ?? ""))
+  ) {
+    return Array.from({ length: nLayers }, (_, i) =>
+      i >= from ? "sliding_attention" : "full_attention",
+    );
+  }
   return null;
+}
+
+/**
+ * `model_type`s whose window applies to every layer. A bare `sliding_window` looks the same on these
+ * and on Gemma 2, whose class alternates it with full attention, so only the class can tell them
+ * apart: these are the ones transformers gives no `layer_types`. Anything unlisted is read as mixed,
+ * the direction that promises less cache.
+ */
+const UNIFORM_WINDOW_MODEL_TYPES = new Set([
+  "ministral3",
+  "mistral",
+  "mixtral",
+  "phi3",
+  "phi4_multimodal",
+  "phimoe",
+  "qwen3_moe",
+  "starcoder2",
+]);
+
+/**
+ * {@link ModelMemoryFacts.kvLayouts} for a config; mirrors `interp_engine.memory.kv_cache_layouts`.
+ * `order` is the decoder layer behind each visit, so a looped trunk repeats its core layers.
+ */
+function kvLayouts(
+  cfg: Json,
+  order: number[],
+  kinds: string[] | null,
+  dims: { nBlocks: number; nKvHeads: number; headDim: number },
+): [number, number, number][] | null {
+  if (kvLatentWidth(cfg) || !dims.nKvHeads || !dims.headDim) return null;
+  const swaHeads = firstInt(cfg, ["swa_num_key_value_heads"]);
+  const swaDim = firstInt(cfg, ["swa_head_dim"]);
+  const globalHeads =
+    cfg.attention_k_eq_v === true
+      ? firstInt(cfg, ["num_global_key_value_heads"])
+      : 0;
+  const globalDim = firstInt(cfg, ["global_head_dim"]);
+  const valueDim = firstInt(cfg, ["v_head_dim"]);
+  const firstShared = dims.nBlocks - firstInt(cfg, ["num_kv_shared_layers"]);
+  const found: [number, number, number][] = [];
+  let shared = false;
+  for (const layer of order) {
+    const kind = kinds?.[layer]?.toLowerCase();
+    if (kind && NO_ATTENTION_LAYER_KINDS.has(kind)) continue;
+    if (layer >= firstShared) {
+      shared = true;
+      continue;
+    }
+    let heads = dims.nKvHeads;
+    let dim = dims.headDim;
+    if (kind?.includes("sliding")) {
+      heads = swaHeads || heads;
+      dim = swaDim || dim;
+    } else if (kind) {
+      heads = globalHeads || heads;
+      dim = globalDim || dim;
+    }
+    const value = valueDim && valueDim !== dims.headDim ? valueDim : dim;
+    const width = heads * (dim + value);
+    const same = found.find(([, h, w]) => h === heads && w === width);
+    if (same) same[0] += 1;
+    else found.push([1, heads, width]);
+  }
+  return found.length > 1 || shared ? found : null;
 }
 
 /**
@@ -846,11 +961,26 @@ function configQuantMethod(config: Json): string {
     if (typeof method === "string" && method) {
       const named = method.toLowerCase();
       const scheme =
-        named === "compressed-tensors" ? compressedTensorsScheme(q) : "";
+        named === "compressed-tensors"
+          ? compressedTensorsScheme(q)
+          : named === "modelopt"
+            ? modeloptScheme(q)
+            : named === "bitsandbytes"
+              ? bitsandbytesScheme(q)
+              : "";
       return scheme ? `${named} ${scheme}` : named;
     }
   }
   return "";
+}
+
+/** bitsandbytes names the library, not a width: the config's own flags say which it packed at. */
+function bitsandbytesScheme(q: Json): string {
+  return q.load_in_4bit === true
+    ? "int4"
+    : q.load_in_8bit === true
+      ? "int8"
+      : "";
 }
 
 /**
@@ -878,6 +1008,16 @@ function compressedTensorsScheme(q: Json): string {
     if (best === null || bits < best[0]) best = [bits, `${kind}${bits}`];
   }
   return best?.[1] ?? "";
+}
+
+/**
+ * The weight format a `modelopt` config really declares, e.g. `nvfp4`. `modelopt` names the exporter,
+ * and the format is beside it in `quant_algo` or `config_groups`. Mirrors `memory._modelopt_scheme`.
+ */
+function modeloptScheme(q: Json): string {
+  const algo =
+    typeof q.quant_algo === "string" ? q.quant_algo.toLowerCase() : "";
+  return schemeWidth(algo) !== null ? algo : compressedTensorsScheme(q);
 }
 
 /** The stored dtype. `dtype` first: transformers v5 renamed `torch_dtype` and warns on the old name. */
@@ -963,9 +1103,8 @@ function configParamCount(config: Json, facts: TrunkDims): number {
     ? nExperts * 3 * facts.dModel * moeInter +
       nShared * 3 * facts.dModel * moeInter
     : 3 * facts.dModel * inter;
-  const tied =
-    cfg.tie_word_embeddings === true || config.tie_word_embeddings === true;
-  const embeddings = facts.vocabSize * facts.dModel * (tied ? 1 : 2);
+  const embeddings =
+    facts.vocabSize * facts.dModel * (facts.tiedEmbeddings ? 1 : 2);
   return Math.round(facts.nLayers * (attn + mlp) + embeddings);
 }
 
@@ -984,6 +1123,8 @@ interface TrunkDims {
   nExperts: number;
   layerTypes: string[] | null;
   slidingWindow: number | null;
+  uniformWindow: boolean;
+  kvLayouts: [number, number, number][] | null;
   nResidualStreams: number;
   maxPositionEmbeddings: number;
   architecture: string;
@@ -1006,6 +1147,8 @@ const NO_DIMS: TrunkDims = {
   nExperts: 0,
   layerTypes: null,
   slidingWindow: null,
+  uniformWindow: false,
+  kvLayouts: null,
   nResidualStreams: 1,
   maxPositionEmbeddings: 0,
   architecture: "",
@@ -1060,26 +1203,19 @@ function loopPlan(config: Json, nBlocks: number): LoopPlan | null {
 }
 
 /**
- * `[visits, kinds per visit]` on a looped trunk, else the layers unchanged. For memory a visit is a
- * layer: vLLM and transformers both give every pass its own copy of the core layers' KV cache.
- * Mirrors `interp_engine.memory.looped_layers`.
+ * The decoder layer behind each visit: every layer once, or a looped trunk's core once per pass. For
+ * memory a visit is a layer: vLLM and transformers both give every pass its own copy of the core
+ * layers' KV cache. Mirrors `interp_engine.memory.looped_layers`.
  */
-function loopedLayers(
-  config: Json,
-  nLayers: number,
-  kinds: string[] | null,
-): [number, string[] | null] {
+function layerVisits(config: Json, nLayers: number): number[] {
   const plan = loopPlan(config, nLayers);
-  if (!plan) return [nLayers, kinds];
+  if (!plan) return Array.from({ length: nLayers }, (_, i) => i);
   const visits: number[] = [];
   for (let i = 0; i < plan.start; i += 1) visits.push(i);
   for (let pass = 0; pass < plan.passes; pass += 1)
     for (let i = plan.start; i < plan.end; i += 1) visits.push(i);
   for (let i = plan.end; i < nLayers; i += 1) visits.push(i);
-  return [
-    visits.length,
-    kinds && kinds.length >= nLayers ? visits.map((i) => kinds[i]) : null,
-  ];
+  return visits;
 }
 
 /** Mirrors the memory-relevant half of `interp_engine.facts.resolve_facts`. */
@@ -1094,10 +1230,28 @@ function trunkDims(config: Json): TrunkDims {
   const dModel = firstInt(cfg, ["hidden_size", "n_embd", "n_embed", "d_model"]);
   const statedHeadDim = firstInt(cfg, ["head_dim"]);
   const headDim = statedHeadDim || (nHeads ? Math.trunc(dModel / nHeads) : 0);
-  const slidingWindow = firstInt(cfg, ["sliding_window"]);
-  const kinds = layerTypes(cfg);
+  // `sliding_window_size` and `model_max_length` below are Inkling's spellings, which transformers
+  // also maps through `attribute_map`.
+  // `use_sliding_window: false` leaves the window in the file and unused.
+  const slidingWindow =
+    cfg.use_sliding_window === false
+      ? 0
+      : firstInt(cfg, ["sliding_window", "sliding_window_size"]);
   const blocks = firstInt(cfg, ["num_hidden_layers", "n_layer"]);
-  const [nLayers, visitKinds] = loopedLayers(config, blocks, kinds);
+  const kinds = layerTypes(cfg, blocks);
+  const visits = layerVisits(config, blocks);
+  const nLayers = visits.length;
+  const visitKinds =
+    kinds && nLayers !== blocks
+      ? kinds.length >= blocks
+        ? visits.map((i) => kinds[i])
+        : null
+      : kinds;
+  const uniformWindow =
+    !kinds &&
+    slidingWindow > 0 &&
+    UNIFORM_WINDOW_MODEL_TYPES.has(String(cfg.model_type ?? ""));
+  const nKvHeads = effectiveKvHeads(cfg, nHeads);
   // `n_positions` is the GPT-2 family's spelling, and transformers exposes it *as*
   // `max_position_embeddings` through `GPT2Config.attribute_map` -- so reading only the modern name
   // leaves gpt2 with no advertised context at all, and the sizer then recommends a 4096 default for
@@ -1106,20 +1260,22 @@ function trunkDims(config: Json): TrunkDims {
     "max_position_embeddings",
     "n_positions",
     "n_ctx",
+    "model_max_length",
   ]);
   const derivedDims: string[] = [];
   if (!statedHeadDim && headDim) derivedDims.push("head_dim");
   if (!context) derivedDims.push("max_position_embeddings");
   // Only worth naming on a model that says it has a window: a plain full-attention trunk needs no
   // per-layer table and loses nothing by having none.
-  if (!kinds && slidingWindow) derivedDims.push("layer_types");
+  if (!kinds && slidingWindow && !uniformWindow)
+    derivedDims.push("layer_types");
   return {
     nLayers,
     physicalLayers: nLayers === blocks ? 0 : blocks,
     minBatchedTokens: cfg === config ? 0 : MM_MIN_BATCHED_TOKENS,
     dModel,
     nHeads,
-    nKvHeads: effectiveKvHeads(cfg, nHeads),
+    nKvHeads,
     headDim,
     vHeadDim: firstInt(cfg, ["v_head_dim"]) || headDim,
     kvLatentWidth: kvLatentWidth(cfg),
@@ -1135,6 +1291,12 @@ function trunkDims(config: Json): TrunkDims {
     nExperts: firstInt(cfg, EXPERT_COUNT_FIELDS),
     layerTypes: visitKinds,
     slidingWindow: slidingWindow || null,
+    uniformWindow,
+    kvLayouts: kvLayouts(cfg, visits, kinds, {
+      nBlocks: blocks,
+      nKvHeads,
+      headDim,
+    }),
     nResidualStreams: residualStreams(cfg),
     maxPositionEmbeddings: context,
     architecture:
@@ -1216,6 +1378,17 @@ export async function resolveModel(
 
   const config = configResult.data;
   const dims = config ? trunkDims(config) : { ...NO_DIMS };
+  // Silence about tying reads as tied, but a checkpoint that lists its own output matrix has answered:
+  // Inkling's config never mentions it and ships an `unembed` beside the `embed`.
+  if (
+    config &&
+    (textConfig(config).tie_word_embeddings ?? config.tie_word_embeddings) ===
+      undefined &&
+    Object.keys(indexResult.data?.weight_map ?? {}).some((name) =>
+      /(^|\.)(lm_head|unembed)\.weight$/.test(name),
+    )
+  )
+    dims.tiedEmbeddings = false;
   if (!config) {
     notes.push(
       configResult.status === 401 || configResult.status === 403
@@ -1341,16 +1514,37 @@ export async function resolveModel(
   }
 
   let quantMethod = config ? configQuantMethod(config) : "";
-  if (!quantMethod) {
-    const q = asRecord(apiConfig.quantization_config);
-    const method = q?.quant_method ?? q?.quantization;
-    if (typeof method === "string" && method)
-      quantMethod = method.toLowerCase();
-  }
+  if (!quantMethod) quantMethod = configQuantMethod(apiConfig as Json);
+  const declaredInConfig = Boolean(quantMethod);
   if (!quantMethod) quantMethod = schemeFromHeaders(elementsByDtype);
 
+  // NVIDIA's ModelOpt exports declare both schemes in a sidecar and leave `config.json` with no
+  // `quantization_config` at all, so this is the only place the KV width is stated. One small JSON,
+  // fetched only when the weights are quantized -- a dense checkpoint has no such file and asking
+  // for it would spend a round trip per model to learn nothing.
+  let kvQuantAlgo = "";
+  if (quantMethod) {
+    const sidecar = await fetchRepoJson<HfQuantConfig>(
+      id,
+      "hf_quant_config.json",
+      options,
+    );
+    const algo = sidecar.data?.quantization?.kv_cache_quant_algo;
+    if (typeof algo === "string" && algo) kvQuantAlgo = algo.toLowerCase();
+    // The exporter without its algorithm: the sidecar has it.
+    const weightAlgo = sidecar.data?.quantization?.quant_algo;
+    if (
+      quantMethod === "modelopt" &&
+      typeof weightAlgo === "string" &&
+      schemeWidth(weightAlgo) !== null
+    )
+      quantMethod = `${quantMethod} ${weightAlgo.toLowerCase()}`;
+  }
+
   // A 4-bit scheme packed in bytes is the case the aggregate is ambiguous on -- see
-  // `readShardHeaders`. If the headers cannot be read, the aggregate stands.
+  // `readShardHeaders`. If the headers cannot be read, the aggregate
+  // stands: already unpacked where the config declares the scheme, since that is what the Hub reads.
+  let unpackedByHub = false;
   if (
     !fromHeaders &&
     schemeWidth(quantMethod) === 0.5 &&
@@ -1367,22 +1561,9 @@ export async function resolveModel(
       elementsByDtype = measured.elements;
       quantMetadata = measured.metadata;
       fromHeaders = true;
+    } else {
+      unpackedByHub = declaredInConfig;
     }
-  }
-
-  // NVIDIA's ModelOpt exports declare both schemes in a sidecar and leave `config.json` with no
-  // `quantization_config` at all, so this is the only place the KV width is stated. One small JSON,
-  // fetched only when the weights are quantized -- a dense checkpoint has no such file and asking
-  // for it would spend a round trip per model to learn nothing.
-  let kvQuantAlgo = "";
-  if (quantMethod) {
-    const sidecar = await fetchRepoJson<HfQuantConfig>(
-      id,
-      "hf_quant_config.json",
-      options,
-    );
-    const algo = sidecar.data?.quantization?.kv_cache_quant_algo;
-    if (typeof algo === "string" && algo) kvQuantAlgo = algo.toLowerCase();
   }
 
   const storedDtype = config ? configStoredDtype(config) : "";
@@ -1432,7 +1613,7 @@ export async function resolveModel(
               ]),
             )
           : elementsByDtype,
-        quantMethod,
+        unpackedByHub ? "" : quantMethod,
         fromHeaders ? expertDtype : "",
         !fromHeaders,
       )
@@ -1565,6 +1746,8 @@ export function recurrentLayers(facts: ModelMemoryFacts): number {
 
 /** Layers that allocate a KV cache at all, whatever length of it they keep. */
 export function kvCachingLayers(facts: ModelMemoryFacts): number {
+  if (facts.kvLayouts)
+    return facts.kvLayouts.reduce((sum, [layers]) => sum + layers, 0);
   return Math.max(facts.nLayers - recurrentLayers(facts), 0);
 }
 

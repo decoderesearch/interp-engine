@@ -592,9 +592,21 @@ export function concurrentSequences(est: MemoryEstimate): number {
  * One when the head dims were never read, matching `kvCacheWidth`'s `2 * d_model` fallback. That
  * figure is a whole-model worst case with no head structure behind it, and dividing a worst case by
  * a rank count would invent exactly the precision the fallback exists because we lack.
+ *
+ * Where layers differ in KV heads each divides by its own count, so this is the whole cache over one
+ * card's share of it, and need not be a whole number.
  */
 export function kvShards(facts: ModelMemoryFacts, numGpus: number): number {
   const tp = Math.max(Math.trunc(numGpus), 1);
+  if (facts.kvLayouts) {
+    let total = 0;
+    let held = 0;
+    for (const [layers, heads, width] of facts.kvLayouts) {
+      total += layers * width;
+      held += (layers * width) / Math.min(tp, heads);
+    }
+    return total / held;
+  }
   if (facts.kvLatentWidth > 0 || facts.nKvHeads <= 0 || facts.headDim <= 0)
     return 1;
   return Math.min(tp, facts.nKvHeads);
@@ -629,6 +641,13 @@ export function kvBytesPerToken(
     const model = dtypeBytes(modelDtype);
     width = declared === null ? model : Math.min(declared, model);
   }
+  if (facts.kvLayouts) {
+    const elements = facts.kvLayouts.reduce(
+      (sum, [layers, , perLayer]) => sum + layers * perLayer,
+      0,
+    );
+    return elements * width;
+  }
   return kvCachingLayers(facts) * Math.max(kvCacheWidth(facts), 1) * width;
 }
 
@@ -659,14 +678,15 @@ export function kvBytesForContext(
  * Whether some layers cache a window rather than the whole context.
  *
  * The per-layer table answers it outright when there is one. When there is not, a declared
- * `sliding_window` is enough: a trunk does not carry a window it never uses, and the Python reaches
- * the same conclusion from the layer pattern its model class fills in. Inferring it matters because
- * the overhead it selects makes the KV capacity *smaller* — leaving it off is the optimistic
- * direction, and 10% of optimism on a cache figure is a pod that accepts work it cannot hold.
+ * `sliding_window` is enough unless the family applies it to every layer, which vLLM serves from one
+ * block table with nothing to mix: the Python reaches the same conclusion from the layer pattern its
+ * model class fills in. Inferring it matters because the overhead it selects makes the KV capacity
+ * *smaller* — leaving it off is the optimistic direction, and 10% of optimism on a cache figure is a
+ * pod that accepts work it cannot hold.
  */
 function isHybridTrunk(facts: ModelMemoryFacts): boolean {
   if (facts.layerTypes) return fullAttentionLayers(facts) < facts.nLayers;
-  return facts.slidingWindow !== null;
+  return facts.slidingWindow !== null && !facts.uniformWindow;
 }
 
 /**
@@ -968,10 +988,12 @@ const num = (value: number) => Math.round(value).toLocaleString("en-US");
  * The gpt-oss / MXFP4 trap as a number rather than a warning: transformers needs `kernels`, Triton
  * and compute capability 7.5, and if any is missing it *warns* and expands the weights instead of
  * failing. Two bytes a logical parameter, which is why `paramCount` has to be logical rather than
- * stored — a packed repo reports containers.
+ * stored — a packed repo reports containers. Zero on bitsandbytes, which has no such fallback:
+ * without the library the load raises.
  */
 export function dequantizedBytes(facts: ModelMemoryFacts): number {
-  if (!facts.weights.quantMethod) return 0;
+  const method = facts.weights.quantMethod;
+  if (!method || method.includes("bitsandbytes")) return 0;
   return Math.trunc(facts.weights.paramCount * 2);
 }
 
@@ -1322,7 +1344,7 @@ export function estimate(
         : "") +
       (tp > 1
         ? shards > 1
-          ? `, sharded ${shards} ways`
+          ? `, sharded ${Number(shards.toPrecision(3))} ways`
           : ", replicated on every rank"
         : ""),
   });
