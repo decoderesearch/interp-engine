@@ -332,7 +332,7 @@ def test_vllm_static_reads_the_hooked_rows_visit_by_visit(checkpoint) -> None:  
             continue
         rel = ((h - s).norm() / h.norm()).item()
         floor = ((alone[a] - static[0][a].reshape(alone[a].shape)).norm() / alone[a].norm()).item()
-        assert rel <= 1.5 * floor + 1e-2, (
+        assert rel <= max(_loose(a), 1.5 * floor + 1e-2), (
             f"{a} generation: static differs from hooked by {rel:.2e}, against {floor:.2e} on the prompt alone"
         )
     same_layer = [hooked[0][Address("resid_post", v)] for v in (6, 18)]

@@ -56,6 +56,9 @@ class Family:
     unpinned_ok: bool | None
     gpu_memory_utilization: float = 0.3
     load: dict = field(default_factory=dict)
+    #: Multi-GB weights that leave a 24 GB card (the CI L4) no room for the static buffers: run with
+    #: ``-m xl`` on a bigger card.
+    xl: bool = False
 
 
 FAMILIES = [
@@ -70,11 +73,14 @@ FAMILIES = [
         (0, 11, 12, 41),
         unpinned_ok=True,
         gpu_memory_utilization=0.75,
+        xl=True,
     ),
     # GraniteMoeHybrid: Bamba's mixer, softmax at 10, 13, 17, 27.
     Family("granite_h", "ibm-granite/granite-4.0-h-350m", (0, 10, 20, 31), unpinned_ok=True),
     # OLMo's own GatedDeltaNet with softmax every fourth layer.
-    Family("olmo_hybrid", "allenai/Olmo-Hybrid-7B", (0, 3, 18, 31), unpinned_ok=True, gpu_memory_utilization=0.75),
+    Family(
+        "olmo_hybrid", "allenai/Olmo-Hybrid-7B", (0, 3, 18, 31), unpinned_ok=True, gpu_memory_utilization=0.75, xl=True
+    ),
 ]
 
 TEXT = (
@@ -109,7 +115,10 @@ def _pad_to(n: int) -> int | None:
     return next((size for size in GRAPH_SIZES if size >= n), None)
 
 
-@pytest.fixture(scope="module", params=FAMILIES, ids=[f.name for f in FAMILIES])
+@pytest.fixture(
+    scope="module",
+    params=[pytest.param(f, id=f.name, marks=[pytest.mark.xl] if f.xl else []) for f in FAMILIES],
+)
 def family(request) -> Family:  # noqa: ANN001
     return request.param
 
