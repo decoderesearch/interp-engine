@@ -92,14 +92,17 @@ def _make_steer_modifier(spec: dict, dev, dt):
     the alternative would be to pick a stream on the caller's behalf.
     """
     op = steer_method(spec.get("op", SteerMethod.ADDITIVE))
-    vec = torch.tensor(spec["vector"], dtype=torch.float32).to(dev, dt)
+    vec = torch.tensor(spec["vector"], dtype=torch.float32)
     stream = spec.get("stream")
     if stream is not None:
         return _one_stream(_make_steer_modifier({**spec, "stream": None}, dev, dt), int(stream))
 
+    # Compute norms, projections, and scaling in fp32 before casting deltas back to the residual
+    # dtype: in fp16, `1e-12` underflows to 0 (causing 0/0 NaNs) and intermediate norms/products
+    # overflow 65504 even when the final delta fits cleanly. Matches `steer.py` and `static_program.py`.
     match op:
         case SteerMethod.ADDITIVE:
-            delta = vec * float(spec["coeff"])
+            delta = (vec * float(spec["coeff"])).to(dev, dt)
 
             def _modify_add(_full: torch.Tensor) -> torch.Tensor:
                 return delta
@@ -107,28 +110,28 @@ def _make_steer_modifier(spec: dict, dev, dt):
             return _modify_add
 
         case SteerMethod.ORTHOGONAL:
-            unit = vec / vec.norm().clamp_min(1e-12)
+            unit = (vec / torch.linalg.vector_norm(vec).clamp_min(1e-12)).to(dev)
             coeff = float(spec["coeff"])
 
             def _modify_orthogonal(full: torch.Tensor) -> torch.Tensor:
-                proj = (full.to(unit.dtype) * unit).sum(dim=-1, keepdim=True)  # [T,1]
-                return (coeff - 1.0) * proj * unit
+                proj = (full.to(torch.float32) * unit).sum(dim=-1, keepdim=True)  # [T,1]
+                return ((coeff - 1.0) * proj * unit).to(full.dtype)
 
             return _modify_orthogonal
 
         case SteerMethod.PROJECTION_CAP:
-            unit = vec / vec.norm().clamp_min(1e-12)
+            unit = (vec / torch.linalg.vector_norm(vec).clamp_min(1e-12)).to(dev)
             lo = spec.get("min")
             hi = spec.get("max")
 
             def _modify_projection_cap(full: torch.Tensor) -> torch.Tensor:
-                proj = (full.to(unit.dtype) * unit).sum(dim=-1, keepdim=True)  # [T,1]
+                proj = (full.to(torch.float32) * unit).sum(dim=-1, keepdim=True)  # [T,1]
                 capped = proj
                 if lo is not None:
                     capped = torch.clamp(capped, min=float(lo))
                 if hi is not None:
                     capped = torch.clamp(capped, max=float(hi))
-                return (capped - proj) * unit
+                return ((capped - proj) * unit).to(full.dtype)
 
             return _modify_projection_cap
 
@@ -136,13 +139,15 @@ def _make_steer_modifier(spec: dict, dev, dt):
         # (`norm_scaled_add_delta`, `ablate_delta`, `swap_delta`); `tests/test_steer_math_parity.py`
         # holds the two sides together.
         case SteerMethod.NORM_SCALED_ADD:
+            vec_dev = vec.to(dev)
             eps = float(spec.get("eps", 1e-12))
             strength = float(spec["coeff"])
             max_frac = float(spec.get("max_fraction", 1.0))
 
             def _modify_norm_scaled_add(full: torch.Tensor) -> torch.Tensor:
-                scale = torch.linalg.vector_norm(full, dim=-1, keepdim=True)
-                injected = (strength * scale) * vec
+                h = full.to(torch.float32)
+                scale = torch.linalg.vector_norm(h, dim=-1, keepdim=True)
+                injected = (strength * scale) * vec_dev
                 injected_norm = torch.linalg.vector_norm(injected, dim=-1, keepdim=True)
                 max_norm = max_frac * scale
                 clamp = torch.where(
@@ -150,28 +155,28 @@ def _make_steer_modifier(spec: dict, dev, dt):
                     max_norm / injected_norm.clamp_min(eps),
                     torch.ones_like(injected_norm),
                 )
-                return injected * clamp
+                return (injected * clamp).to(full.dtype)
 
             return _modify_norm_scaled_add
 
         case SteerMethod.ABLATE:
-            unit = vec / vec.norm().clamp_min(float(spec.get("eps", 1e-12)))
+            unit = (vec / torch.linalg.vector_norm(vec).clamp_min(float(spec.get("eps", 1e-12)))).to(dev)
 
             def _modify_ablate(full: torch.Tensor) -> torch.Tensor:
-                proj = (full * unit).sum(dim=-1, keepdim=True)
-                return -(proj * unit)
+                proj = (full.to(torch.float32) * unit).sum(dim=-1, keepdim=True)
+                return (-(proj * unit)).to(full.dtype)
 
             return _modify_ablate
 
         case SteerMethod.SWAP:
             eps = float(spec.get("eps", 1e-12))
-            source_unit = vec / vec.norm().clamp_min(eps)
-            target = torch.tensor(spec["target"], dtype=torch.float32).to(dev, dt)
-            target_unit = target / target.norm().clamp_min(eps)
+            source_unit = (vec / torch.linalg.vector_norm(vec).clamp_min(eps)).to(dev)
+            target = torch.tensor(spec["target"], dtype=torch.float32)
+            target_unit = (target / torch.linalg.vector_norm(target).clamp_min(eps)).to(dev)
 
             def _modify_swap(full: torch.Tensor) -> torch.Tensor:
-                coefficient = (full * source_unit).sum(dim=-1, keepdim=True)
-                return coefficient * (target_unit - source_unit)
+                coefficient = (full.to(torch.float32) * source_unit).sum(dim=-1, keepdim=True)
+                return (coefficient * (target_unit - source_unit)).to(full.dtype)
 
             return _modify_swap
 
