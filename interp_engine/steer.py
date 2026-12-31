@@ -127,7 +127,7 @@ class OrthogonalProjector:
 
     def __init__(self, steering_vector: torch.Tensor):
         self.steering_vector = steering_vector
-        self._unit = unit_vector(steering_vector)
+        self._unit = unit_vector(steering_vector.to(torch.float32))
 
     def delta(self, activations: torch.Tensor, strength_multiplier: float = 1.0) -> torch.Tensor:
         """What to ADD to ``activations`` to rescale their component along the vector.
@@ -135,9 +135,9 @@ class OrthogonalProjector:
         The delta rather than the result, so a position mask can scale it -- steering some
         positions and not others is then one multiply, on this and every other steering method.
         """
-        unit = self._unit.to(device=activations.device, dtype=activations.dtype)
-        projection = (activations * unit).sum(dim=-1, keepdim=True)
-        return (strength_multiplier - 1.0) * projection * unit
+        unit = self._unit.to(device=activations.device, dtype=torch.float32)
+        projection = (activations.to(torch.float32) * unit).sum(dim=-1, keepdim=True)
+        return ((strength_multiplier - 1.0) * projection * unit).to(activations.dtype)
 
     def project(self, activations: torch.Tensor, strength_multiplier: float = 1.0) -> torch.Tensor:
         """The steered activations. ``delta`` is the primitive; this is the readable form."""
@@ -157,14 +157,14 @@ def projection_cap_delta(
     component orthogonal to ``vector`` alone: only the scalar projection moves, and only where it
     was outside the bounds, so a residual already inside them is returned unchanged.
     """
-    unit = unit_vector(vector).to(device=activations.device, dtype=activations.dtype)
-    projection = (activations * unit).sum(dim=-1, keepdim=True)
+    unit = unit_vector(vector.to(device=activations.device, dtype=torch.float32))
+    projection = (activations.to(torch.float32) * unit).sum(dim=-1, keepdim=True)
     capped = projection
     if minimum is not None:
         capped = torch.clamp(capped, min=float(minimum))
     if maximum is not None:
         capped = torch.clamp(capped, max=float(maximum))
-    return (capped - projection) * unit
+    return ((capped - projection) * unit).to(activations.dtype)
 
 
 def norm_scaled_add_delta(
@@ -181,8 +181,9 @@ def norm_scaled_add_delta(
     given: a lens direction carries its magnitude, and a norm-relative strength on top of a unit
     vector would be a different intervention from the one the lens UI has always applied.
     """
-    v = vector.to(device=activations.device, dtype=activations.dtype)
-    scale = torch.linalg.vector_norm(activations, dim=-1, keepdim=True)
+    h = activations.to(torch.float32)
+    v = vector.to(device=activations.device, dtype=torch.float32)
+    scale = torch.linalg.vector_norm(h, dim=-1, keepdim=True)
     injected = (strength * scale) * v
     injected_norm = torch.linalg.vector_norm(injected, dim=-1, keepdim=True)
     max_norm = max_fraction * scale
@@ -191,7 +192,7 @@ def norm_scaled_add_delta(
         max_norm / injected_norm.clamp_min(eps),
         torch.ones_like(injected_norm),
     )
-    return injected * clamp
+    return (injected * clamp).to(activations.dtype)
 
 
 def ablate_delta(activations: torch.Tensor, vector: torch.Tensor) -> torch.Tensor:
@@ -200,16 +201,16 @@ def ablate_delta(activations: torch.Tensor, vector: torch.Tensor) -> torch.Tenso
     ``OrthogonalProjector(vector).delta(h, 0.0)`` in different words, kept as its own name because
     the lens asks for it by this one and the worker has an op of the same name.
     """
-    unit = unit_vector(vector).to(device=activations.device, dtype=activations.dtype)
-    return -(activations * unit).sum(dim=-1, keepdim=True) * unit
+    unit = unit_vector(vector.to(device=activations.device, dtype=torch.float32))
+    return (-(activations.to(torch.float32) * unit).sum(dim=-1, keepdim=True) * unit).to(activations.dtype)
 
 
 def swap_delta(activations: torch.Tensor, vector: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
     """``(h·v̂)(t̂ - v̂)``: what to ADD to move the component along ``vector`` onto ``target``."""
-    source_unit = unit_vector(vector).to(device=activations.device, dtype=activations.dtype)
-    target_unit = unit_vector(target).to(device=activations.device, dtype=activations.dtype)
-    coefficient = (activations * source_unit).sum(dim=-1, keepdim=True)
-    return coefficient * (target_unit - source_unit)
+    source_unit = unit_vector(vector.to(device=activations.device, dtype=torch.float32))
+    target_unit = unit_vector(target.to(device=activations.device, dtype=torch.float32))
+    coefficient = (activations.to(torch.float32) * source_unit).sum(dim=-1, keepdim=True)
+    return (coefficient * (target_unit - source_unit)).to(activations.dtype)
 
 
 def subspace_patch_delta(activations: torch.Tensor, vector: torch.Tensor, *, coeff: float = 1.0) -> torch.Tensor:
@@ -290,7 +291,7 @@ def _prepared_vector(spec: SteerSpec, ref: torch.Tensor) -> torch.Tensor:
         # Kept (2, d_model) and fp32, as the worker holds it: its pseudoinverse is taken in fp32, and a
         # pair rounded to the model dtype first would patch slightly different coordinates there.
         return spec.vector.to(device=ref.device, dtype=torch.float32)
-    vec = spec.vector.to(device=ref.device, dtype=ref.dtype)
+    vec = spec.vector.to(device=ref.device, dtype=torch.float32)
     if not torch.isfinite(vec).all():
         raise ValueError("Steering vector contains inf or nan values")
     if spec.normalize:
@@ -309,7 +310,7 @@ def steer_delta(spec: SteerSpec, activations: torch.Tensor, vector: torch.Tensor
     """
     match steer_method(spec.method):
         case SteerMethod.ADDITIVE:
-            return spec.coeff * vector
+            return (spec.coeff * vector.to(device=activations.device, dtype=torch.float32)).to(activations.dtype)
         case SteerMethod.ORTHOGONAL:
             return OrthogonalProjector(vector).delta(activations, spec.coeff)
         case SteerMethod.PROJECTION_CAP:

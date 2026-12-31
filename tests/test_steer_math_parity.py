@@ -693,3 +693,126 @@ def test_a_static_program_stream_writes_one_stream_as_the_worker_does(spec: dict
     got = apply_ops(stack, compile_ops(spec))
     torch.testing.assert_close(got, _worker_delta(spec, stack), rtol=1e-5, atol=1e-5)
     assert got[:, [0, 1, 3]].abs().max() == 0
+
+
+# ── half-precision (fp16) stability and 3-way parity ────────────────────────────────────────
+
+
+@pytest.mark.parametrize("scale", [1e4, 1e5, 1e-8])
+def test_direction_ops_survive_extreme_vector_scales_in_fp16(scale: float) -> None:
+    """Large vectors (~1e4/1e5) overflow fp16 norms or values, and tiny vectors (~1e-8) underflow;
+    normalizing in fp32 keeps eager, worker, and static_program finite and identical."""
+    from interp_engine.steer import _prepared_vector
+    from interp_engine.vllm_capture.static_program import apply_ops, compile_ops
+
+    residual = _residual().to(torch.float16)
+    vector = _vector() * scale
+    target = _other_vector(11) * scale
+
+    cases = [
+        (
+            SteerSpec(vector=vector, layer=0, coeff=2.0, method=SteerMethod.ORTHOGONAL),
+            {"op": "orthogonal", "vector": vector.tolist(), "coeff": 2.0},
+        ),
+        (
+            SteerSpec(vector=vector, layer=0, method=SteerMethod.PROJECTION_CAP, min=-0.5, max=0.5),
+            {"op": "projection_cap", "vector": vector.tolist(), "min": -0.5, "max": 0.5},
+        ),
+        (
+            SteerSpec(vector=vector, layer=0, method=SteerMethod.ABLATE),
+            {"op": "ablate", "vector": vector.tolist()},
+        ),
+        (
+            SteerSpec(vector=vector, layer=0, method=SteerMethod.SWAP, target=target),
+            {"op": "swap", "vector": vector.tolist(), "target": target.tolist()},
+        ),
+    ]
+    for eager_spec, worker_spec in cases:
+        prepared = _prepared_vector(eager_spec, residual)
+        eager = steer_delta(eager_spec, residual, prepared)
+        worker = _worker_delta(worker_spec, residual)
+        static = apply_ops(residual, compile_ops(worker_spec)).to(torch.float16)
+        assert eager.dtype == worker.dtype == torch.float16
+        assert torch.isfinite(eager).all() and torch.isfinite(worker).all()
+        torch.testing.assert_close(eager, worker, rtol=1e-3, atol=1e-3)
+        torch.testing.assert_close(worker, static, rtol=1e-3, atol=1e-3)
+
+
+@pytest.mark.parametrize("op", ["orthogonal", "projection_cap", "ablate", "swap"])
+def test_worker_zero_vector_in_fp16_returns_zero_not_nan(op: str) -> None:
+    """In fp16, clamp_min(1e-12) rounds to 0.0, turning 0 / norm.clamp_min(1e-12) into NaN."""
+    residual = _residual().to(torch.float16)
+    zero = [0.0] * D_MODEL
+    spec: dict = {"op": op, "vector": zero}
+    if op == "orthogonal":
+        spec["coeff"] = 2.0
+    elif op == "projection_cap":
+        spec["min"], spec["max"] = -0.5, 0.5
+    elif op == "swap":
+        spec["target"] = zero
+    delta = _worker_delta(spec, residual)
+    assert delta.dtype == torch.float16
+    assert torch.isfinite(delta).all()
+    torch.testing.assert_close(delta, torch.zeros_like(delta))
+
+
+@pytest.mark.parametrize("strength", [500.0, -500.0, 2000.0])
+def test_norm_scaled_add_clamps_large_strength_in_fp16_without_nan(strength: float) -> None:
+    """A large strength capped by max_fraction must clamp rather than overflow fp16 before clamping."""
+    from interp_engine.vllm_capture.static_program import apply_ops, compile_ops
+
+    torch.manual_seed(0)
+    residual = (torch.randn(4, 256) * 12.5).to(torch.float16)
+    vec = torch.randn(256, dtype=torch.float32)
+    vec = vec / torch.linalg.vector_norm(vec)
+    spec = {"op": "norm_scaled_add", "vector": vec.tolist(), "coeff": strength, "max_fraction": 0.5}
+    eager = norm_scaled_add_delta(residual, vec, strength=strength, max_fraction=0.5)
+    worker = _worker_delta(spec, residual)
+    static = apply_ops(residual, compile_ops(spec)).to(torch.float16)
+    assert eager.dtype == worker.dtype == torch.float16
+    assert torch.isfinite(eager).all() and torch.isfinite(worker).all()
+    torch.testing.assert_close(eager, worker, rtol=1e-3, atol=1e-2)
+    torch.testing.assert_close(worker, static, rtol=1e-3, atol=1e-2)
+
+
+def test_large_fp16_residuals_survive_norm_scaled_add_and_orthogonal() -> None:
+    """Finite fp16 residuals whose L2 norm or intermediate (coeff-1)*proj exceeds 65504 stay finite."""
+    from interp_engine.vllm_capture.static_program import apply_ops, compile_ops
+
+    torch.manual_seed(1)
+    residual = (torch.randn(2, 4096) * 1200.0).to(torch.float16)
+    assert torch.isfinite(residual).all()
+    vec = torch.randn(4096, dtype=torch.float32)
+    vec = vec / torch.linalg.vector_norm(vec)
+
+    ns_spec = {"op": "norm_scaled_add", "vector": vec.tolist(), "coeff": 0.1, "max_fraction": 0.5}
+    ns_eager = norm_scaled_add_delta(residual, vec, strength=0.1, max_fraction=0.5)
+    ns_worker = _worker_delta(ns_spec, residual)
+    ns_static = apply_ops(residual, compile_ops(ns_spec)).to(torch.float16)
+    assert torch.isfinite(ns_eager).all() and torch.isfinite(ns_worker).all()
+    torch.testing.assert_close(ns_eager, ns_worker, rtol=1e-3, atol=1e-1)
+    torch.testing.assert_close(ns_worker, ns_static, rtol=1e-3, atol=1e-1)
+
+    res_10k = (torch.randn(2, 4096) * 160.0).to(torch.float16)
+    orth_vec = res_10k[0].float()
+    orth_spec = {"op": "orthogonal", "vector": orth_vec.tolist(), "coeff": 10.0}
+    orth_eager = OrthogonalProjector(orth_vec).delta(res_10k, 10.0)
+    orth_worker = _worker_delta(orth_spec, res_10k)
+    orth_static = apply_ops(res_10k, compile_ops(orth_spec)).to(torch.float16)
+    assert torch.isfinite(orth_eager).all() and torch.isfinite(orth_worker).all()
+    torch.testing.assert_close(orth_eager, orth_worker, rtol=1e-3, atol=1.0)
+    torch.testing.assert_close(orth_worker, orth_static, rtol=1e-3, atol=1.0)
+
+
+def test_orthogonal_projector_fp16_vector_matches_ablate_delta() -> None:
+    """Constructing OrthogonalProjector directly from an fp16 vector keeps _unit in fp32
+    so it matches ablate_delta without double-rounding the direction."""
+    torch.manual_seed(42)
+    residual = torch.randn(8, 256, dtype=torch.float16)
+    vector = (torch.randn(256, dtype=torch.float32) * 100.0).to(torch.float16)
+    torch.testing.assert_close(
+        OrthogonalProjector(vector).delta(residual, 0.0),
+        ablate_delta(residual, vector),
+        rtol=0.0,
+        atol=0.0,
+    )
